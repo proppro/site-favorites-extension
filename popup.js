@@ -18,22 +18,6 @@ let suppressNextFavRender = false;
 let favoritesDirty = false;
 let renderVersion = 0;
 
-const localIconMap = new Map(Object.entries({
-  'github.com': 'github.png',
-  'www.github.com': 'github.png',
-  'bilibili.com': 'bilibili.png',
-  'www.bilibili.com': 'bilibili.png',
-  'cn.bing.com': 'bing.png',
-  'www.cn.bing.com': 'bing.png',
-  'kimi.com': 'kimi.png',
-  'www.kimi.com': 'kimi.png',
-  'www.deepseek.com': 'deepseek.png',
-  'chat.deepseek.com': 'deepseek.png',
-  'www.chat.deepseek.com': 'deepseek.png',
-  'www.iconfont.cn': 'iconfont.png',
-  'zcode.z.ai': 'zcode.png'
-}));
-
 function hostname(url) {
   try { return new URL(url).hostname; } catch { return ''; }
 }
@@ -44,26 +28,15 @@ async function loadState() {
     iconCache: state[ICON_CACHE_KEY] || {} };
 }
 
-function generateLetterIcon(host, size = 64) {
-  const letter = (host.replace(/^www\./, '')[0] || '?').toUpperCase();
-  if (letterIcons.has(letter)) return letterIcons.get(letter);
-  const canvas = document.createElement('canvas');
-  canvas.width = canvas.height = size;
-  const ctx = canvas.getContext('2d');
-  const hue = (letter.charCodeAt(0) * 23) % 360;
-  const tint = ctx.createLinearGradient(0, 0, size, size);
-  tint.addColorStop(0, `hsl(${hue} 65% 91%)`);
-  tint.addColorStop(1, `hsl(${hue} 55% 73%)`);
-  ctx.fillStyle = tint;
-  ctx.fillRect(0, 0, size, size);
-  ctx.fillStyle = `hsl(${hue} 40% 23%)`;
-  ctx.font = `600 ${Math.round(size * 0.57)}px system-ui, sans-serif`;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(letter, size / 2, size / 2);
-  const dataUrl = canvas.toDataURL();
-  letterIcons.set(letter, dataUrl);
-  return dataUrl;
+function generateLetterIcon(host) {
+  const [first = '?'] = host.replace(/^www\./, '');
+  const letter = first.toUpperCase().replace(/[<>&"'\u0000-\u001f\uD800-\uDFFF]/gu, '?');
+  if (!letterIcons.has(letter)) {
+    const hue = (letter.codePointAt(0) * 23) % 360;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="t" x2="1" y2="1"><stop stop-color="hsl(${hue},65%,91%)"/><stop offset="1" stop-color="hsl(${hue},55%,73%)"/></linearGradient></defs><rect width="64" height="64" fill="url(#t)"/><text x="32" y="33" text-anchor="middle" dominant-baseline="central" font-family="system-ui,sans-serif" font-weight="600" font-size="36" fill="hsl(${hue},40%,23%)">${letter}</text></svg>`;
+    letterIcons.set(letter, `data:image/svg+xml,${encodeURIComponent(svg)}`);
+  }
+  return letterIcons.get(letter);
 }
 
 function setIconSource(img, src, host) {
@@ -73,17 +46,14 @@ function setIconSource(img, src, host) {
     img.src = generateLetterIcon(host);
   };
   img.src = src;
-  img.classList.add('visible');
 }
 
 function applyIconToImg(img, url, iconCache, requestMissing = true) {
   const host = hostname(url);
   const cached = iconCache[url];
-  const asset = localIconMap.get(host);
-  const src = typeof cached === 'string' && cached.startsWith('data:image/') ? cached :
-    asset ? chrome.runtime.getURL(`icons/${asset}`) : generateLetterIcon(host);
-  setIconSource(img, src, host);
-  if (!requestMissing || cached || asset || requestedOrigins.has(url)) return;
+  const validCached = typeof cached === 'string' && cached.startsWith('data:image/') ? cached : null;
+  setIconSource(img, validCached || generateLetterIcon(host), host);
+  if (!requestMissing || validCached || requestedOrigins.has(url)) return;
   requestedOrigins.add(url);
   // The worker publishes success through storage.onChanged and deduplicates ongoing fetches.
   chrome.runtime.sendMessage({ type: 'CACHE_ICON', origin: url, pageUrl: url }).catch(() => {});
@@ -105,27 +75,15 @@ async function render() {
     favoritesDirty = false;
     hideContextMenu();
     const fragment = document.createDocumentFragment();
-    favs.forEach((favorite, index) => {
+    for (const favorite of favs) {
       const node = tpl.content.cloneNode(true);
       const item = node.querySelector('.fav-item');
       item.dataset.url = favorite.url;
-      item.dataset.index = String(index);
       item.title = favorite.title || hostname(favorite.url) || favorite.url;
       item.setAttribute('aria-label', item.title);
       applyIconToImg(node.querySelector('.fav-icon'), favorite.url, iconCache);
-      item.addEventListener('pointerdown', event => startDrag(event, item));
-      item.addEventListener('click', event => {
-        // Pointer clicks are handled on pointerup; retain keyboard/assistive clicks.
-        if (event.detail === 0) openFavorite(item.dataset.url);
-      });
-      item.addEventListener('contextmenu', event => {
-        event.preventDefault();
-        if (dragState) return;
-        const rect = item.getBoundingClientRect();
-        showContextMenu(item, event.clientX || rect.left, event.clientY || rect.bottom);
-      });
       fragment.appendChild(node);
-    });
+    }
     grid.replaceChildren(fragment);
   } catch (error) {
     console.warn('Site Favorites:', error);
@@ -136,7 +94,7 @@ function startDrag(event, item) {
   if (event.button !== 0 || dragState || suppressNextFavRender) return;
   hideContextMenu();
   const rect = item.getBoundingClientRect();
-  const index = Number(item.dataset.index);
+  const index = [...grid.children].indexOf(item);
   dragState = { pointerId: event.pointerId, item, startX: event.clientX, startY: event.clientY,
     offsetX: event.clientX - rect.left, offsetY: event.clientY - rect.top,
     startIndex: index, currentIndex: index, active: false, frame: 0 };
@@ -157,7 +115,6 @@ function moveToSlot(gridEl, item, index, animate) {
   const first = animate ? siblings.map(el => el.getBoundingClientRect()) : [];
   for (const el of siblings) moves.get(el)?.cancel();
   gridEl.insertBefore(item, siblings[index] || null);
-  [...gridEl.children].forEach((el, i) => { el.dataset.index = String(i); });
   if (!animate) return;
   const last = siblings.map(el => el.getBoundingClientRect());
   siblings.forEach((el, i) => {
@@ -172,10 +129,12 @@ function moveToSlot(gridEl, item, index, animate) {
 }
 
 function updateDragSlot(state) {
+  const total = grid.children.length;
+  if (total < 2) return;
   const parsedGap = parseFloat(getComputedStyle(grid).columnGap);
   const gap = Number.isFinite(parsedGap) ? parsedGap : 4;
   const target = targetSlotIndex(state.x, state.y, grid.getBoundingClientRect(),
-    state.item.offsetWidth, gap, grid.children.length);
+    state.item.offsetWidth, gap, total);
   if (target === state.currentIndex) return;
   moveToSlot(grid, state.item, target, !reducedMotion.matches);
   state.currentIndex = target;
@@ -210,7 +169,9 @@ window.addEventListener('pointermove', event => {
     document.body.appendChild(state.ghost);
     state.item.classList.add('drag-placeholder');
     grid.classList.add('is-dragging');
-    state.frame = requestAnimationFrame(() => scrollDuringDrag(state));
+    if (panel.scrollHeight > panel.clientHeight) {
+      state.frame = requestAnimationFrame(() => scrollDuringDrag(state));
+    }
   }
   state.ghost.style.left = `${state.x - state.offsetX}px`;
   state.ghost.style.top = `${state.y - state.offsetY}px`;
@@ -258,6 +219,24 @@ function finishDrag(event, canceled = false) {
   }
 }
 
+grid.addEventListener('pointerdown', event => {
+  const item = event.target.closest?.('.fav-item');
+  if (item) startDrag(event, item);
+});
+grid.addEventListener('click', event => {
+  // Pointer clicks are handled on pointerup; retain keyboard/assistive clicks.
+  const item = event.target.closest?.('.fav-item');
+  if (item && event.detail === 0) openFavorite(item.dataset.url);
+});
+grid.addEventListener('contextmenu', event => {
+  const item = event.target.closest?.('.fav-item');
+  if (!item) return;
+  event.preventDefault();
+  if (dragState) return;
+  const rect = item.getBoundingClientRect();
+  showContextMenu(item, event.clientX || rect.left, event.clientY || rect.bottom);
+});
+
 window.addEventListener('pointerup', event => finishDrag(event));
 window.addEventListener('pointercancel', event => finishDrag(event, true));
 grid.addEventListener('lostpointercapture', event => finishDrag(event, true));
@@ -300,7 +279,7 @@ refreshBtn.addEventListener('click', async () => {
   item.classList.add('refreshing');
   try {
     const result = await chrome.runtime.sendMessage({ type: 'CACHE_ICON', origin, pageUrl: origin, force: true });
-    if (result?.ok) setIconSource(item.querySelector('.fav-icon'), result.dataUrl, hostname(origin));
+    if (result?.ok && item.isConnected) setIconSource(item.querySelector('.fav-icon'), result.dataUrl, hostname(origin));
   } catch (error) {
     console.warn('Site Favorites:', error);
   } finally {

@@ -6,9 +6,15 @@ const MAX_RAW_ICON_BYTES = 64 * 1024;
 const MAX_FETCH_BYTES = 2 * 1024 * 1024;
 const MAX_HTML_BYTES = 128 * 1024;
 const FETCH_TIMEOUT_MS = 3500;
+const IMAGE_SIGNATURES = [
+  ['image/png', [137, 80, 78, 71, 13, 10, 26, 10]],
+  ['image/x-icon', [0, 0, 1, 0]],
+  ['image/jpeg', [255, 216, 255]],
+  ['image/gif', [71, 73, 70, 56]]
+];
 const inFlightIconFetches = new Map();
-let favoritesWriteQueue = Promise.resolve();
-let cacheWriteQueue = Promise.resolve();
+const queueFavorites = createQueue();
+const queueCache = createQueue();
 
 function toOrigin(url) {
   if (typeof url !== 'string') return null;
@@ -20,9 +26,13 @@ function toOrigin(url) {
   }
 }
 
-async function loadFavorites() {
-  const state = await chrome.storage.local.get(STORAGE_KEY);
-  return Array.isArray(state[STORAGE_KEY]) ? state[STORAGE_KEY] : [];
+async function readStorage(key, fallback, isValid) {
+  const { [key]: value } = await chrome.storage.local.get(key);
+  return isValid(value) ? value : fallback;
+}
+
+function loadFavorites() {
+  return readStorage(STORAGE_KEY, [], Array.isArray);
 }
 
 function saveFavorites(favs) {
@@ -33,21 +43,17 @@ function isCache(value) {
   return value && typeof value === 'object' && !Array.isArray(value);
 }
 
-async function loadIconCache() {
-  const state = await chrome.storage.local.get(ICON_CACHE_KEY);
-  return isCache(state[ICON_CACHE_KEY]) ? state[ICON_CACHE_KEY] : {};
+function loadIconCache() {
+  return readStorage(ICON_CACHE_KEY, {}, isCache);
 }
 
-function queueFavorites(operation) {
-  const next = favoritesWriteQueue.then(operation);
-  favoritesWriteQueue = next.catch(() => {});
-  return next;
-}
-
-function queueCache(operation) {
-  const next = cacheWriteQueue.then(operation);
-  cacheWriteQueue = next.catch(() => {});
-  return next;
+function createQueue() {
+  let pending = Promise.resolve();
+  return operation => {
+    const next = pending.then(operation);
+    pending = next.catch(() => {});
+    return next;
+  };
 }
 
 function setCachedIcon(origin, dataUrl) {
@@ -179,17 +185,8 @@ async function readBoundedBody(response, limit, truncate = false) {
 
 function detectImageMimeFromBytes(bytes) {
   const matches = (signature, offset = 0) => signature.every((b, i) => bytes[offset + i] === b);
-  if (matches([137, 80, 78, 71, 13, 10, 26, 10])) return 'image/png';
-  if (matches([0, 0, 1, 0])) return 'image/x-icon';
-  if (matches([255, 216, 255])) return 'image/jpeg';
-  if (matches([71, 73, 70, 56])) return 'image/gif';
   if (matches([82, 73, 70, 70]) && matches([87, 69, 66, 80], 8)) return 'image/webp';
-  return null;
-}
-
-function isHtmlOrInvalidXml(head) {
-  return /^<(?:!doctype|html\b|head\b|body\b)/.test(head) ||
-    (head.startsWith('<?xml') && !/<svg(?:\s|>)/.test(head));
+  return IMAGE_SIGNATURES.find(([, signature]) => matches(signature))?.[0] ?? null;
 }
 
 async function blobToCompactDataUrl(blob) {
@@ -197,10 +194,9 @@ async function blobToCompactDataUrl(blob) {
   const buffer = await blob.arrayBuffer();
   const bytes = new Uint8Array(buffer);
   const head = new TextDecoder().decode(bytes.subarray(0, 256)).trimStart().toLowerCase();
-  if (isHtmlOrInvalidXml(head)) return null;
-  if (/^<svg(?:\s|>)/.test(head) || (head.startsWith('<?xml') && /<svg(?:\s|>)/.test(head))) {
-    return bytes.length <= MAX_RAW_ICON_BYTES ? asDataUrl('image/svg+xml', buffer) : null;
-  }
+  const isSvg = /^<svg[\s>]|^<\?xml[\s\S]*<svg[\s>]/.test(head);
+  if (isSvg) return bytes.length <= MAX_RAW_ICON_BYTES ? asDataUrl('image/svg+xml', buffer) : null;
+  if (/^<(?:!doctype|html\b|head\b|body\b|\?xml)/.test(head)) return null;
   let bitmap;
   try {
     bitmap = await createImageBitmap(blob);
@@ -313,8 +309,8 @@ function fetchAndCacheIcon(origin, pageUrl, force = false) {
   if (inFlightIconFetches.has(origin)) return inFlightIconFetches.get(origin);
   const request = (async () => {
     if (!(await loadFavorites()).some(f => f.url === origin)) return null;
-    const cache = await loadIconCache();
-    if (!force && cache[origin]) return cache[origin];
+    const cached = (await loadIconCache())[origin];
+    if (!force && typeof cached === 'string' && cached.startsWith('data:image/')) return cached;
     const dataUrl = await fetchIconDataUrl(origin, pageUrl);
     return dataUrl ? setCachedIcon(origin, dataUrl) : null;
   })().finally(() => inFlightIconFetches.delete(origin));
@@ -333,16 +329,21 @@ chrome.bookmarks.onChanged.addListener((_id, changes) => {
   return addOrEnsureFavorite(changes?.url, changes?.title).catch(logStorageError);
 });
 
-chrome.runtime.onInstalled.addListener(() => {
-  queueFavorites(async () => {
-    const state = await chrome.storage.local.get(STORAGE_KEY);
-    if (!Array.isArray(state[STORAGE_KEY])) await saveFavorites([]);
-  }).catch(logStorageError);
-  queueCache(async () => {
-    const state = await chrome.storage.local.get(ICON_CACHE_KEY);
-    if (!isCache(state[ICON_CACHE_KEY])) await chrome.storage.local.set({ [ICON_CACHE_KEY]: {} });
-  }).catch(logStorageError);
-});
+chrome.runtime.onInstalled.addListener(() => queueFavorites(async () => {
+  const stored = await readStorage(STORAGE_KEY, null, Array.isArray);
+  if (!stored) await saveFavorites([]);
+  const origins = new Set((stored || []).map(f => f.url));
+  await queueCache(async () => {
+    const cache = await readStorage(ICON_CACHE_KEY, null, isCache);
+    const keys = Object.keys(cache || {});
+    const kept = keys.filter(origin => origins.has(origin));
+    if (!cache || kept.length !== keys.length) {
+      await chrome.storage.local.set({
+        [ICON_CACHE_KEY]: Object.fromEntries(kept.map(origin => [origin, cache[origin]]))
+      });
+    }
+  });
+}).catch(logStorageError));
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (sender.id !== chrome.runtime.id) return;

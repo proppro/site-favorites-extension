@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Site Favorites",
-  "version": "1.2",
-  "description": "收藏当前网站并在弹出面板显示图标，点击图标在新标签页打开站点首页。通过监听书签创建自动添加。",
+  "version": "1.3",
+  "description": "自动收录书签网站到托盘面板，支持本地缓存图标与跨行拖拽排序。",
   "permissions": [
     "storage",
     "unlimitedStorage",
