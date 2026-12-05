@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "Site Favorites",
+  "version": "1.2",
+  "description": "收藏当前网站并在弹出面板显示图标，点击图标在新标签页打开站点首页。通过监听书签创建自动添加。",
+  "permissions": [
+    "storage",
+    "unlimitedStorage",
+    "tabs",
+    "bookmarks",
+    "favicon"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Site Favorites",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

@@ -1,0 +1,212 @@
+:root {
+  color-scheme: light dark;
+  --cols: 5;
+  --icon-size: 16px;
+  --tile-size: 34px;
+  --gap: 4px;
+  --pad-x: 10px;
+  --pad-y: 12px;
+  --grid-width: calc(var(--cols) * var(--tile-size) + (var(--cols) - 1) * var(--gap));
+  --base: #f3f3f4;
+  --ink: #242424;
+  --top-sheen: rgb(255 255 255 / 62%);
+  --light: rgb(255 255 255 / 64%);
+  --silver: rgb(90 90 90 / 9%);
+  --spot: rgb(255 255 255 / 52%);
+  --tile-hover: rgb(255 255 255 / 72%);
+  --tile-hover-border: rgb(0 0 0 / 6%);
+  --tile-hover-shadow: 0 1px 3px rgb(0 0 0 / 5%);
+  --tile-active: rgb(0 0 0 / 5%);
+  --ghost-shadow: rgb(0 0 0 / 15%);
+  --scroll-thumb: rgb(0 0 0 / 22%);
+  --menu: rgb(250 250 250 / 90%);
+  --danger: #9e263d;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --base: #202124;
+    --ink: #ededee;
+    --top-sheen: rgb(255 255 255 / 13%);
+    --light: rgb(255 255 255 / 11%);
+    --silver: rgb(0 0 0 / 19%);
+    --spot: rgb(255 255 255 / 12%);
+    --tile-hover: rgb(255 255 255 / 9%);
+    --tile-hover-border: rgb(255 255 255 / 10%);
+    --tile-hover-shadow: 0 1px 3px rgb(0 0 0 / 24%);
+    --tile-active: rgb(255 255 255 / 5%);
+    --ghost-shadow: rgb(0 0 0 / 38%);
+    --scroll-thumb: rgb(255 255 255 / 27%);
+    --menu: rgb(44 44 44 / 92%);
+    --danger: #ff9bad;
+  }
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+body {
+  width: calc(var(--grid-width) + var(--pad-x) * 2);
+  font: 13px system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--base);
+}
+
+#panel {
+  position: relative;
+  box-sizing: border-box;
+  width: 100%;
+  max-height: 360px;
+  overflow: hidden auto;
+  padding: var(--pad-y) var(--pad-x);
+  border: none;
+  border-radius: 0;
+  box-shadow: inset 0 1px 0 var(--top-sheen);
+}
+
+/* Only the shared surface moves; icons sit above these layers. */
+#panel::before,
+#panel::after {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+}
+
+#panel::before {
+  background:
+    radial-gradient(ellipse at 24% 18%, var(--light), transparent 46%),
+    radial-gradient(ellipse at 68% 75%, var(--silver), transparent 52%);
+  background-size: 220% 220%;
+  animation: glassDrift 9s ease-in-out infinite alternate;
+}
+
+@keyframes glassDrift {
+  from { background-position: 14% 25%; }
+  to { background-position: 78% 66%; }
+}
+
+#panel::after {
+  background: radial-gradient(120px circle at var(--gx, 50%) var(--gy, 0%), var(--spot), transparent 72%);
+  opacity: 0;
+  transition: opacity 220ms ease;
+}
+
+#panel.pointer-active::after { opacity: 1; }
+#panel::-webkit-scrollbar { width: 4px; }
+#panel::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 4px; }
+
+#grid {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: repeat(var(--cols), var(--tile-size));
+  gap: var(--gap);
+  width: var(--grid-width);
+  min-height: var(--tile-size);
+}
+
+.fav-item {
+  position: relative;
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: var(--tile-size);
+  height: var(--tile-size);
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  box-shadow: none;
+  cursor: pointer;
+  touch-action: none;
+  background: transparent;
+  transition: background 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+}
+
+#grid:not(.is-dragging) .fav-item:hover {
+  background: var(--tile-hover);
+  border-color: var(--tile-hover-border);
+  box-shadow: var(--tile-hover-shadow);
+}
+
+#grid:not(.is-dragging) .fav-item:active { background: var(--tile-active); }
+.fav-item:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+#grid.is-dragging .fav-item { transition: none; }
+
+.fav-item.drag-placeholder {
+  opacity: 0;
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+  outline: none;
+}
+
+.drag-ghost {
+  position: fixed;
+  z-index: 10000;
+  pointer-events: none;
+  margin: 0;
+  transform: scale(1.06);
+  transition: none;
+  background: var(--tile-hover);
+  border: 1px solid var(--tile-hover-border);
+  border-radius: 6px;
+  box-shadow: 0 6px 14px var(--ghost-shadow);
+}
+
+.fav-icon {
+  display: block;
+  width: var(--icon-size);
+  height: var(--icon-size);
+  border-radius: 3px;
+  object-fit: contain;
+  pointer-events: none;
+  -webkit-user-drag: none;
+  opacity: 0;
+  transition: opacity 180ms ease;
+}
+.fav-icon.visible { opacity: 1; }
+.refreshing .fav-icon { animation: refresh-pulse 800ms ease-in-out infinite alternate; }
+@keyframes refresh-pulse { to { opacity: 0.4; } }
+
+#context-menu {
+  position: fixed;
+  z-index: 9999;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  box-sizing: border-box;
+  min-width: 96px;
+  padding: 2px;
+  border: 1px solid var(--tile-hover-border);
+  border-radius: 8px;
+  background: var(--menu);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+  box-shadow: 0 4px 12px var(--ghost-shadow);
+}
+#context-menu.hidden { display: none; }
+#context-menu button {
+  padding: 4px 10px;
+  border: none;
+  border-radius: 5px;
+  background: none;
+  color: var(--ink);
+  text-align: left;
+  font: 12px/14px system-ui, sans-serif;
+  cursor: pointer;
+}
+#context-menu button:is(:hover, :focus-visible) { background: var(--tile-hover); }
+#context-menu button.danger:is(:hover, :focus-visible) { color: var(--danger); }
+
+@media (prefers-reduced-motion: reduce) {
+  .fav-item, .fav-icon { transition: none; }
+  #panel::before, .refreshing .fav-icon { animation: none; }
+  #panel::after { display: none; }
+}

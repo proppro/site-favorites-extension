@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Site Favorites</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div id="panel">
+    <div id="grid"></div>
+  </div>
+
+  <div id="context-menu" class="hidden">
+    <button id="refresh-icon-btn" type="button">刷新图标</button>
+    <button id="delete-btn" type="button" class="danger">删除</button>
+  </div>
+
+  <template id="fav-tpl">
+    <button type="button" class="fav-item" data-url="">
+      <img class="fav-icon" draggable="false" alt="" />
+    </button>
+  </template>
+  <script src="popup.js"></script>
+</body>
+</html>
