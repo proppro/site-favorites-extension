@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Site Favorites",
-  "version": "1.3",
-  "description": "自动收录书签网站到托盘面板，支持本地缓存图标与跨行拖拽排序。",
+  "version": "1.4",
+  "description": "自动收录书签网站到托盘面板，支持本地缓存图标、跨行拖拽排序与原地长按雾化移除。",
   "permissions": [
     "storage",
     "unlimitedStorage",

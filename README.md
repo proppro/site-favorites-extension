@@ -12,7 +12,7 @@ A lightweight Chrome Extension (Manifest V3) that turns your bookmarked websites
 - **5-Column Tray Layout**: Compact 5-icons-per-row grid with a subtle frosted glass backdrop and automatic light/dark theme adaptation.
 - **Instant Local Icon Cache**: Automatically fetches site favicons in the background (from active tabs, `/favicon.ico`, page `<link>` tags, or Chrome's built-in `_favicon` cache) and stores compact Base64 icons locally in `chrome.storage.local` for instant offline rendering.
 - **Smooth Drag-and-Drop Reordering**: Drag icons freely across rows with smooth FLIP animations; custom order persists automatically.
-- **Context Menu Actions**: Right-click any icon to **Refresh Icon** (`刷新图标`) or **Delete** (`删除`).
+- **Hold-to-Delete (Frost Dissolve)**: Press and hold any icon in place for 0.9s to dissolve and remove it with a subtle frost-poof animation—no context menus or extra UI clutter.
 - **Privacy-First**: Zero third-party favicon lookup services—all data and cached icons stay strictly on your local device.
 
 ## Installation (Developer Mode)
@@ -29,8 +29,8 @@ A lightweight Chrome Extension (Manifest V3) that turns your bookmarked websites
 
 - **Add a site**: Bookmark any webpage in Chrome—its site icon is automatically added to the panel.
 - **Open a site**: Click any icon to open its homepage in a new tab.
-- **Reorder**: Drag and drop icons anywhere in the 5-column grid.
-- **Manage**: Right-click an icon to refresh its cached favicon or remove it from the tray.
+- **Reorder**: Drag icons freely across the 5-column grid.
+- **Remove**: Press and hold an icon in place for 0.9s until it dissolves; release early or start dragging to cancel.
 
 ## Project Structure
 
@@ -40,6 +40,6 @@ site-favorites-extension/
 ├── background.js       # Bookmark listener, serialized storage queues, and icon cacher
 ├── popup.html          # Tray popup markup
 ├── popup.css           # Windows 11 tray-inspired styling with light/dark support
-├── popup.js            # 5-column grid rendering, drag-and-drop, and context menu
+├── popup.js            # 5-column grid rendering, drag-and-drop sorting, and hold-to-delete
 └── icons/              # Extension toolbar icons (16, 32, 48, 128 px)
 ```

@@ -1,18 +1,16 @@
 const panel = document.getElementById('panel');
 const grid = document.getElementById('grid');
 const tpl = document.getElementById('fav-tpl');
-const contextMenu = document.getElementById('context-menu');
-const refreshBtn = document.getElementById('refresh-icon-btn');
-const deleteBtn = document.getElementById('delete-btn');
 const STORAGE_KEY = 'favorites';
 const ICON_CACHE_KEY = 'iconCache';
 const GRID_COLS = 5;
 const DRAG_THRESHOLD = 5;
+const HOLD_GRACE_MS = 135;
+const HOLD_DELETE_MS = 900;
 const requestedOrigins = new Set();
 const letterIcons = new Map();
 const moves = new WeakMap();
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
-let currentContextTarget = null;
 let dragState = null;
 let suppressNextFavRender = false;
 let favoritesDirty = false;
@@ -73,7 +71,6 @@ async function render() {
       return;
     }
     favoritesDirty = false;
-    hideContextMenu();
     const fragment = document.createDocumentFragment();
     for (const favorite of favs) {
       const node = tpl.content.cloneNode(true);
@@ -90,16 +87,106 @@ async function render() {
   }
 }
 
+function cleanupHoldVisual(item) {
+  if (!item) return;
+  item.classList.remove('is-holding');
+  const icon = item.querySelector('.fav-icon');
+  if (icon) {
+    icon.style.transform = '';
+    icon.style.opacity = '';
+    icon.style.filter = '';
+  }
+  item.querySelector('.hold-mist')?.remove();
+}
+
+function updateHoldVisual(item, ratio) {
+  item.classList.add('is-holding');
+  let mist = item.querySelector('.hold-mist');
+  if (!mist) {
+    mist = document.createElement('span');
+    mist.className = 'hold-mist';
+    mist.setAttribute('aria-hidden', 'true');
+    item.appendChild(mist);
+  }
+  mist.style.opacity = `${(ratio * 0.95).toFixed(3)}`;
+  const icon = item.querySelector('.fav-icon');
+  if (reducedMotion.matches) {
+    mist.style.transform = '';
+    if (icon) {
+      icon.style.filter = `grayscale(${(ratio * 0.9).toFixed(2)})`;
+      icon.style.opacity = `${(1 - ratio * 0.72).toFixed(3)}`;
+    }
+    return;
+  }
+  mist.style.transform = `scale(${(0.7 + ratio * 0.45).toFixed(3)})`;
+  if (icon) {
+    icon.style.filter = `blur(${(ratio * 4.2).toFixed(2)}px) grayscale(${(ratio * 0.9).toFixed(2)})`;
+    icon.style.transform = `scale(${(1 - ratio * 0.42).toFixed(3)})`;
+    icon.style.opacity = `${(1 - ratio * 0.72).toFixed(3)}`;
+  }
+}
+
+function spawnFrostPoof(x, y) {
+  if (reducedMotion.matches) return;
+  const styles = getComputedStyle(document.documentElement);
+  const rose = styles.getPropertyValue('--poof-rose').trim() || 'rgb(190 38 70 / 52%)';
+  const frost = styles.getPropertyValue('--poof-frost').trim() || 'rgb(120 120 132 / 42%)';
+  for (let i = 0; i < 14; i++) {
+    const particle = document.createElement('span');
+    particle.className = 'frost-poof';
+    const size = 4 + Math.random() * 6;
+    particle.style.width = `${size}px`;
+    particle.style.height = `${size}px`;
+    particle.style.left = `${x - size / 2}px`;
+    particle.style.top = `${y - size / 2}px`;
+    particle.style.background = i % 4 === 0 ? rose : frost;
+    document.body.appendChild(particle);
+    const angle = (Math.PI * 2 * i) / 14 + (Math.random() - 0.5) * 0.4;
+    const dist = 12 + Math.random() * 18;
+    const animation = particle.animate([
+      { transform: 'translate(0, 0) scale(0.9)', opacity: 0.85 },
+      { transform: `translate(${Math.cos(angle) * dist}px, ${Math.sin(angle) * dist - 4}px) scale(0.2)`, opacity: 0 }
+    ], {
+      duration: 340 + Math.random() * 140,
+      easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
+      fill: 'forwards'
+    });
+    animation.onfinish = () => particle.remove();
+  }
+}
+
+function tickHold(state) {
+  if (dragState !== state || state.active) return;
+  const elapsed = performance.now() - state.downTime;
+  if (elapsed >= HOLD_GRACE_MS) {
+    state.holdStarted = true;
+    const ratio = Math.min(1, (elapsed - HOLD_GRACE_MS) / (HOLD_DELETE_MS - HOLD_GRACE_MS));
+    updateHoldVisual(state.item, ratio);
+    if (ratio >= 1) {
+      const rect = state.item.getBoundingClientRect();
+      const item = state.item;
+      dragState = null;
+      if (grid.hasPointerCapture(state.pointerId)) grid.releasePointerCapture(state.pointerId);
+      cleanupHoldVisual(item);
+      spawnFrostPoof(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      void deleteFavoriteItem(item);
+      return;
+    }
+  }
+  state.holdFrame = requestAnimationFrame(() => tickHold(state));
+}
+
 function startDrag(event, item) {
   if (event.button !== 0 || dragState || suppressNextFavRender) return;
-  hideContextMenu();
   const rect = item.getBoundingClientRect();
   const index = [...grid.children].indexOf(item);
   dragState = { pointerId: event.pointerId, item, startX: event.clientX, startY: event.clientY,
-    offsetX: event.clientX - rect.left, offsetY: event.clientY - rect.top,
-    startIndex: index, currentIndex: index, active: false, frame: 0 };
+    x: event.clientX, y: event.clientY, offsetX: event.clientX - rect.left, offsetY: event.clientY - rect.top,
+    startIndex: index, currentIndex: index, downTime: performance.now(),
+    active: false, holdStarted: false, holdFrame: 0, frame: 0 };
   // Capture on the stable grid; moving the button itself in the DOM cannot release this capture.
   try { grid.setPointerCapture(event.pointerId); } catch { /* window listeners still handle in-popup events */ }
+  dragState.holdFrame = requestAnimationFrame(() => tickHold(dragState));
 }
 
 function targetSlotIndex(x, y, rect, tileSize, gap, total) {
@@ -110,12 +197,7 @@ function targetSlotIndex(x, y, rect, tileSize, gap, total) {
   return Math.min(row * GRID_COLS + col, total - 1);
 }
 
-function moveToSlot(gridEl, item, index, animate) {
-  const siblings = [...gridEl.children].filter(el => el !== item);
-  const first = animate ? siblings.map(el => el.getBoundingClientRect()) : [];
-  for (const el of siblings) moves.get(el)?.cancel();
-  gridEl.insertBefore(item, siblings[index] || null);
-  if (!animate) return;
+function animateSiblings(siblings, first) {
   const last = siblings.map(el => el.getBoundingClientRect());
   siblings.forEach((el, i) => {
     const dx = first[i].left - last[i].left;
@@ -126,6 +208,23 @@ function moveToSlot(gridEl, item, index, animate) {
       { duration: 180, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
     ));
   });
+}
+
+function moveToSlot(gridEl, item, index, animate) {
+  const siblings = [...gridEl.children].filter(el => el !== item);
+  const first = animate ? siblings.map(el => el.getBoundingClientRect()) : [];
+  for (const el of siblings) moves.get(el)?.cancel();
+  gridEl.insertBefore(item, siblings[index] || null);
+  if (animate) animateSiblings(siblings, first);
+}
+
+function removeItemAnimated(item) {
+  const siblings = [...grid.children].filter(el => el !== item);
+  const animate = !reducedMotion.matches && siblings.length > 0;
+  const first = animate ? siblings.map(el => el.getBoundingClientRect()) : [];
+  for (const el of siblings) moves.get(el)?.cancel();
+  item.remove();
+  if (animate) animateSiblings(siblings, first);
 }
 
 function updateDragSlot(state) {
@@ -142,8 +241,8 @@ function updateDragSlot(state) {
 
 function scrollDuringDrag(state) {
   if (dragState !== state) return;
-  const rect = panel.getBoundingClientRect();
   if (panel.scrollHeight > panel.clientHeight) {
+    const rect = panel.getBoundingClientRect();
     const edge = 28;
     const delta = state.y < rect.top + edge ? -Math.min(14, rect.top + edge - state.y) :
       state.y > rect.bottom - edge ? Math.min(14, state.y - rect.bottom + edge) : 0;
@@ -159,6 +258,11 @@ window.addEventListener('pointermove', event => {
   state.y = event.clientY;
   if (!state.active) {
     if (Math.hypot(state.x - state.startX, state.y - state.startY) < DRAG_THRESHOLD) return;
+    if (state.holdFrame) {
+      cancelAnimationFrame(state.holdFrame);
+      state.holdFrame = 0;
+    }
+    cleanupHoldVisual(state.item);
     state.active = true;
     state.ghost = state.item.cloneNode(true);
     state.ghost.classList.add('drag-ghost');
@@ -198,11 +302,30 @@ async function saveDragOrder() {
   }
 }
 
+async function deleteFavoriteItem(item) {
+  const url = item.dataset.url;
+  removeItemAnimated(item);
+  const remainingUrls = [...grid.children].map(el => el.dataset.url);
+  suppressNextFavRender = true;
+  try {
+    const result = await chrome.runtime.sendMessage({ type: 'DELETE_FAVORITE', url });
+    if (!result?.ok || !sameOrder(result.favorites, remainingUrls)) favoritesDirty = true;
+  } catch (error) {
+    favoritesDirty = true;
+    console.warn('Site Favorites:', error);
+  } finally {
+    suppressNextFavRender = false;
+    if (favoritesDirty) void render();
+  }
+}
+
 function finishDrag(event, canceled = false) {
   const state = dragState;
   if (!state || (event && event.pointerId !== state.pointerId)) return;
   dragState = null;
   if (state.frame) cancelAnimationFrame(state.frame);
+  if (state.holdFrame) cancelAnimationFrame(state.holdFrame);
+  cleanupHoldVisual(state.item);
   state.ghost?.remove();
   state.item.classList.remove('drag-placeholder');
   grid.classList.remove('is-dragging');
@@ -211,7 +334,11 @@ function finishDrag(event, canceled = false) {
   if (canceled) {
     if (changed || favoritesDirty) void render();
   } else if (!state.active) {
-    openFavorite(state.item.dataset.url);
+    if (state.holdStarted) {
+      if (favoritesDirty) void render();
+    } else {
+      openFavorite(state.item.dataset.url);
+    }
   } else if (changed) {
     void saveDragOrder();
   } else if (favoritesDirty) {
@@ -228,74 +355,18 @@ grid.addEventListener('click', event => {
   const item = event.target.closest?.('.fav-item');
   if (item && event.detail === 0) openFavorite(item.dataset.url);
 });
-grid.addEventListener('contextmenu', event => {
-  const item = event.target.closest?.('.fav-item');
-  if (!item) return;
-  event.preventDefault();
-  if (dragState) return;
-  const rect = item.getBoundingClientRect();
-  showContextMenu(item, event.clientX || rect.left, event.clientY || rect.bottom);
-});
+document.addEventListener('contextmenu', event => event.preventDefault());
 
 window.addEventListener('pointerup', event => finishDrag(event));
 window.addEventListener('pointercancel', event => finishDrag(event, true));
 grid.addEventListener('lostpointercapture', event => finishDrag(event, true));
 window.addEventListener('blur', () => finishDrag(null, true));
 window.addEventListener('keydown', event => {
-  if (event.key !== 'Escape') return;
-  if (dragState) {
-    event.preventDefault();
-    finishDrag(null, true);
-  } else if (currentContextTarget) {
-    event.preventDefault();
-    const item = currentContextTarget;
-    hideContextMenu();
-    item.focus();
-  }
+  if (event.key !== 'Escape' || !dragState) return;
+  event.preventDefault();
+  finishDrag(null, true);
 });
 
-function showContextMenu(item, x, y) {
-  currentContextTarget = item;
-  contextMenu.style.visibility = 'hidden';
-  contextMenu.classList.remove('hidden');
-  const rect = contextMenu.getBoundingClientRect();
-  const clamp = (point, limit, size) => Math.max(6, Math.min(point, limit - size - 6));
-  contextMenu.style.left = `${clamp(x, window.innerWidth, rect.width)}px`;
-  contextMenu.style.top = `${clamp(y, window.innerHeight, rect.height)}px`;
-  contextMenu.style.visibility = 'visible';
-  refreshBtn.focus({ preventScroll: true });
-}
-
-function hideContextMenu() {
-  contextMenu.classList.add('hidden');
-  currentContextTarget = null;
-}
-
-refreshBtn.addEventListener('click', async () => {
-  const item = currentContextTarget;
-  hideContextMenu();
-  if (!item || item.classList.contains('refreshing')) return;
-  const origin = item.dataset.url;
-  item.classList.add('refreshing');
-  try {
-    const result = await chrome.runtime.sendMessage({ type: 'CACHE_ICON', origin, pageUrl: origin, force: true });
-    if (result?.ok && item.isConnected) setIconSource(item.querySelector('.fav-icon'), result.dataUrl, hostname(origin));
-  } catch (error) {
-    console.warn('Site Favorites:', error);
-  } finally {
-    item.classList.remove('refreshing');
-  }
-});
-
-deleteBtn.addEventListener('click', () => {
-  const url = currentContextTarget?.dataset.url;
-  hideContextMenu();
-  if (url) chrome.runtime.sendMessage({ type: 'DELETE_FAVORITE', url }).catch(console.warn);
-});
-
-document.addEventListener('click', event => {
-  if (!contextMenu.contains(event.target)) hideContextMenu();
-});
 panel.addEventListener('pointermove', event => {
   if (reducedMotion.matches) return;
   panel.style.setProperty('--gx', `${event.clientX}px`);
@@ -304,8 +375,9 @@ panel.addEventListener('pointermove', event => {
 });
 panel.addEventListener('pointerleave', () => panel.classList.remove('pointer-active'));
 panel.addEventListener('scroll', () => {
-  hideContextMenu();
-  if (dragState?.active) updateDragSlot(dragState);
+  if (!dragState) return;
+  if (dragState.active) updateDragSlot(dragState);
+  else finishDrag(null, true);
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
