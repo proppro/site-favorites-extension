@@ -90,6 +90,25 @@ node tests/sync.cjs
 node tests/benchmark.cjs "$check/base"
 ```
 
+### Bookmark sync performance
+
+Version 1.6.1 tracks each site's first bookmark separately from additional pages. Edits to additional pages update the index without rebuilding the panel list. Adjacent bookmark events waiting for storage can share one write. A mode switch, reorder, hide or rescan separates batches. Opening the popup now reads just the selected list.
+
+To compare with the original 1.6.0 build, extract its ZIP and run `node tests/sync-benchmark.cjs <folder>` with the folder containing the original manifest. The test uses isolated Chrome profiles, a simulated initial tree, a warm index and a closed popup. It checks the stored site list, titles, IDs and order.
+
+One local run in Chrome for Testing 160 on Windows measured the following times in milliseconds. The first row replays 100 same-site add, rename and remove cycles sequentially and reports the median of five runs. The second replays 200 title changes together. The third concurrently creates 300 real Chrome bookmarks and waits for the extension to finish saving. The two burst tests are single runs. Neither includes opening the popup or downloading icons.
+
+| Operation | Sites before test | 1.6.0 | 1.6.1 | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Same-site edits | 5,000 | 165.2 | 0.5 | 330× |
+| Title changes | 5,000 | 13,258 | 80.1 | 166× |
+| New Chrome bookmarks | 5,000 | 21,927.5 | 178.4 | 123× |
+| New Chrome bookmarks | 1,000 | 4,205.7 | 78.3 | 54× |
+
+The 5,000-site creation test wrote the synced list twice instead of 300 times. Batch size depends on event timing. Individual edits and smaller lists have different costs.
+
+### Icon cache performance
+
 The benchmark runs the same generated 64×64 PNGs in both versions, with the popup closed. It measures the worker handling another bookmark for an already cached site and saving one changed icon. It reports the median per-operation time across seven batches of five operations after one warm-up batch. It excludes startup, migration, network fetches and popup rendering.
 
 One local run in Chrome for Testing 160 on Windows gave these results in milliseconds per operation. Results vary by browser, machine and icon size.

@@ -85,12 +85,15 @@ async function render(favs) {
     let legacy;
     let sync = syncEnabled;
     if (!Array.isArray(favs)) {
-      const lists = await chrome.storage.local.get([STORAGE_KEY, SYNC_KEY, MODE_KEY, 'iconCache']);
+      // The other mode may contain thousands of sites. Leave that list in storage.
+      const settings = await chrome.storage.local.get([MODE_KEY, 'iconCache']);
       if (version !== renderVersion) return;
-      sync = lists[MODE_KEY] === true;
-      const list = lists[sync ? SYNC_KEY : STORAGE_KEY];
+      sync = settings[MODE_KEY] === true;
+      const key = sync ? SYNC_KEY : STORAGE_KEY;
+      const { [key]: list } = await chrome.storage.local.get(key);
+      if (version !== renderVersion) return;
       favs = Array.isArray(list) ? list : [];
-      legacy = lists.iconCache;
+      legacy = settings.iconCache;
     }
     if (sync) favs = favs.filter(f => !f.hidden);
     const keys = favs.filter(f => !itemsByUrl.has(f.url)).map(f => ICON_PREFIX + f.url);

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Site Favorites",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "可选独立收藏或同步浏览器书签，支持本地缓存图标、跨行拖拽排序与原地长按雾化移除。",
   "permissions": [
     "alarms",

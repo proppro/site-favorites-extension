@@ -4,43 +4,66 @@
 let bookmarkIndex;
 let importing;
 
-function updateBookmark(index, id, node) {
+// Only the first bookmark of an origin supplies the panel's title and icon.
+// Track the other IDs so deleting the first one can promote its successor.
+function updateBookmark(index, id, node, removed) {
   const old = index.origins.get(id);
   const origin = node && node.url === undefined ? old : toOrigin(node?.url);
+  let changed = false;
   if (old && old !== origin) {
     const group = index.groups.get(old);
+    changed = group.keys().next().value === id;
     group.delete(id);
-    if (!group.size) index.groups.delete(old);
+    if (!group.size) {
+      index.groups.delete(old);
+      removed?.add(old);
+    }
     index.origins.delete(id);
   }
   if (origin) {
+    const title = node.title || origin;
+    let group = index.groups.get(origin);
+    if (!group) {
+      group = new Map();
+      index.groups.set(origin, group);
+      changed = true;
+    } else if (group.keys().next().value === id && group.get(id) !== title) {
+      changed = true;
+    }
     index.origins.set(id, origin);
-    if (!index.groups.has(origin)) index.groups.set(origin, new Map());
-    index.groups.get(origin).set(id, node.title || origin);
+    group.set(id, title);
   }
+  return changed;
 }
 
 // Keep the panel's custom order, appending new sites in bookmark traversal order.
-async function commitSynced(state, index) {
+async function commitSynced(state, index, removed) {
   const remaining = new Map(index.groups);
   const synced = [];
-  function append(url, hidden) {
+  function append(url, old) {
     const group = remaining.get(url);
     if (!group) return;
     const [bookmarkId, title] = group.entries().next().value;
-    const site = { url, title, bookmarkId };
-    if (hidden) site.hidden = true;
-    synced.push(site);
+    if (old && old.bookmarkId === bookmarkId && old.title === title) {
+      synced.push(old);
+    } else {
+      const site = { url, title, bookmarkId };
+      if (old?.hidden) site.hidden = true;
+      synced.push(site);
+    }
     remaining.delete(url);
   }
-  for (const site of state.synced) append(site.url, site.hidden);
+  // A last removal followed by a re-add in one batch creates a new visible slot.
+  for (const site of state.synced) {
+    if (!removed?.has(site.url)) append(site.url, site);
+  }
   for (const origin of remaining.keys()) append(origin);
-  const changed = synced.length !== state.synced.length || synced.some((site, i) => {
-    const old = state.synced[i];
-    return site.url !== old.url || site.title !== old.title || site.bookmarkId !== old.bookmarkId;
-  });
+  const changed = synced.length !== state.synced.length || synced.some((site, i) => site !== state.synced[i]);
   if (!changed && state.sync) return state;
-  return saveLists(state, { [SYNC_KEY]: synced, [MODE_KEY]: true });
+  const updates = {};
+  if (changed) updates[SYNC_KEY] = synced;
+  if (!state.sync) updates[MODE_KEY] = true;
+  return saveLists(state, updates);
 }
 
 async function rebuildSynced(state) {
@@ -57,16 +80,28 @@ async function rebuildSynced(state) {
   return next;
 }
 
-async function handleBookmarks(nodes, rescan = false) {
+async function applySyncEdits(state, nodes) {
+  const removed = new Set();
+  let changed = false;
+  try {
+    for (const { id, node } of nodes) {
+      if (updateBookmark(bookmarkIndex, id, node, removed)) changed = true;
+    }
+    if (changed) await commitSynced(state, bookmarkIndex, removed);
+  } catch (error) {
+    // A failed write must not leave an in-memory index ahead of storage.
+    bookmarkIndex = undefined;
+    throw error;
+  }
+}
+
+async function processBookmarks(nodes, rescan) {
   const collect = await queueFavorites(async state => {
+    if (queuedEdits?.nodes === nodes) queuedEdits = undefined;
     if (state.sync) {
-      if (rescan || !bookmarkIndex) {
-        await rebuildSynced(state);
-      } else {
-        for (const { id, node } of nodes) updateBookmark(bookmarkIndex, id, node);
-        await commitSynced(state, bookmarkIndex);
-      }
-      return [];
+      if (rescan || !bookmarkIndex) await rebuildSynced(state);
+      else await applySyncEdits(state, nodes);
+      return;
     }
 
     // Independent mode only collects incoming HTTP(S) URLs, including imports.
@@ -83,7 +118,26 @@ async function handleBookmarks(nodes, rescan = false) {
     return [...unique];
   });
   // The popup and the maintenance alarm fill large imports in bounded batches.
-  await Promise.all(collect.slice(0, BATCH_SIZE).map(([url, node]) => fetchAndCacheIcon(url, node.url)));
+  if (collect) await Promise.all(collect.slice(0, BATCH_SIZE).map(([url, node]) => fetchAndCacheIcon(url, node.url)));
+}
+
+// Coalesce only adjacent sync notifications still waiting for the storage
+// queue. A mode switch, drag, hide or rescan always starts a separate batch.
+let queuedEdits;
+function handleBookmarks(nodes, rescan = false) {
+  if (rescan || !bookmarkIndex) return processBookmarks(nodes, rescan);
+  if (queuedEdits?.tail === pending) {
+    for (const edit of nodes) queuedEdits.nodes.push(edit);
+    return queuedEdits.result;
+  }
+  const edits = nodes.slice();
+  const result = processBookmarks(edits, false);
+  const batch = { nodes: edits, result, tail: pending };
+  queuedEdits = batch;
+  result.catch(() => {
+    if (queuedEdits === batch) queuedEdits = undefined;
+  });
+  return result;
 }
 
 function addOrEnsureFavorite(url, title, id) {

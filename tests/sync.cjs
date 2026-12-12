@@ -147,4 +147,39 @@ withExtension(path.resolve(__dirname, '..'), async (worker, context) => {
   assert.equal((await state()).syncEnabled, false);
   assert.deepEqual((await state()).favorites, originalList);
   console.log('Failed scan preserved independent mode');
+
+  await page.close();
+  const mixed = await worker.evaluate(async () => {
+    const a = 'https://alpha.example', b = 'https://beta.example';
+    chrome.bookmarks.getTree = async () => [{ children: [
+      { id: 'a', url: a, title: 'Alpha' }, { id: 'b', url: b, title: 'Beta' }
+    ] }];
+    await handleModeMenu({ menuItemId: MENU.sync });
+    const send = (id, node) => handleBookmarks([{ id, node }]);
+    const snapshot = () => queueFavorites(s => s.synced.map(f => [f.title, !!f.hidden]));
+    await deleteFavorite(a, true);
+    await Promise.all([
+      send('extra', { url: a + '/second', title: 'Second' }),
+      send('extra', { title: 'Promoted' }),
+      send('a', null)
+    ]);
+    const promoted = await snapshot();
+    await Promise.all([
+      send('extra', null), send('again', { url: a, title: 'Returned' }),
+      send('b', { title: 'Updated' })
+    ]);
+    const returned = await snapshot();
+    await Promise.all([
+      send('again', { title: 'Synced' }),
+      handleModeMenu({ menuItemId: MENU.independent }),
+      send('later', { url: 'https://later.example', title: 'Independent' })
+    ]);
+    return { promoted, returned, switched: await snapshot(),
+      independent: await queueFavorites(s => s.favs.at(-1).title) };
+  });
+  assert.deepEqual(mixed.promoted, [['Promoted', true], ['Beta', false]]);
+  assert.deepEqual(mixed.returned, [['Updated', false], ['Returned', false]]);
+  assert.deepEqual(mixed.switched, [['Updated', false], ['Synced', false]]);
+  assert.equal(mixed.independent, 'Independent');
+  console.log('Grouped edits preserve hidden state, re-add order and mode boundaries');
 });
