@@ -1,6 +1,12 @@
 // Manifest V3 worker: bookmark order and icon cache are written only here.
 const STORAGE_KEY = 'favorites';
-const ICON_CACHE_KEY = 'iconCache';
+const ICON_PREFIX = 'icon:';
+const CHECK_PREFIX = 'iconCheck:';
+const MAINTENANCE_ALARM = 'refresh-icons';
+const DAY = 24 * 60 * 60 * 1000;
+const ICON_TTL = 30 * DAY;
+const BATCH_SIZE = 12;
+const MAX_DOWNLOADS = 3;
 const MAX_ICON_DIMENSION = 64;
 const MAX_RAW_ICON_BYTES = 64 * 1024;
 const MAX_FETCH_BYTES = 2 * 1024 * 1024;
@@ -13,8 +19,8 @@ const IMAGE_SIGNATURES = [
   ['image/gif', [71, 73, 70, 56]]
 ];
 const inFlightIconFetches = new Map();
-const queueFavorites = createQueue();
-const queueCache = createQueue();
+let pending = Promise.resolve();
+let favoritesState;
 
 function toOrigin(url) {
   if (typeof url !== 'string') return null;
@@ -26,71 +32,69 @@ function toOrigin(url) {
   }
 }
 
-async function readStorage(key, fallback, isValid) {
-  const { [key]: value } = await chrome.storage.local.get(key);
-  return isValid(value) ? value : fallback;
+function indexFavorites(favs) {
+  return { favs, origins: new Set(favs.map(f => f.url)) };
 }
 
-function loadFavorites() {
-  return readStorage(STORAGE_KEY, [], Array.isArray);
+async function loadFavorites() {
+  if (favoritesState) return favoritesState;
+  const { favorites, iconCache } = await chrome.storage.local.get([STORAGE_KEY, 'iconCache']);
+  const state = indexFavorites(Array.isArray(favorites) ? favorites : []);
+  if (!Array.isArray(favorites)) await chrome.storage.local.set({ [STORAGE_KEY]: [] });
+
+  // Upgrade v1.4 and earlier. If interrupted, retry on the next worker start.
+  if (iconCache !== undefined) {
+    const icons = {};
+    for (const origin of state.origins) {
+      const value = iconCache?.[origin];
+      if (typeof value === 'string') icons[ICON_PREFIX + origin] = value;
+    }
+    if (Object.keys(icons).length) await chrome.storage.local.set(icons);
+    await chrome.storage.local.remove('iconCache');
+  }
+  favoritesState = state;
+  return state;
 }
 
-function saveFavorites(favs) {
-  return chrome.storage.local.set({ [STORAGE_KEY]: favs });
+async function saveFavorites(favs) {
+  await chrome.storage.local.set({ [STORAGE_KEY]: favs });
+  favoritesState = indexFavorites(favs);
 }
 
-function isCache(value) {
-  return value && typeof value === 'object' && !Array.isArray(value);
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes[STORAGE_KEY]) favoritesState = undefined;
+});
+
+// Serialize membership checks with writes, but never hold the queue during network I/O.
+function queueFavorites(operation) {
+  const next = pending.then(loadFavorites).then(operation);
+  pending = next.catch(() => {});
+  return next;
 }
 
-function loadIconCache() {
-  return readStorage(ICON_CACHE_KEY, {}, isCache);
-}
-
-function createQueue() {
-  let pending = Promise.resolve();
-  return operation => {
-    const next = pending.then(operation);
-    pending = next.catch(() => {});
-    return next;
-  };
-}
-
-function setCachedIcon(origin, dataUrl) {
-  return queueCache(async () => {
+function setCachedIcon(origin, dataUrl, check = { checkedAt: Date.now() }) {
+  return queueFavorites(async ({ origins }) => {
     // Do not recreate an icon entry for a site deleted while its fetch was running.
-    if (!(await loadFavorites()).some(f => f.url === origin)) return null;
-    const cache = await loadIconCache();
-    cache[origin] = dataUrl;
-    await chrome.storage.local.set({ [ICON_CACHE_KEY]: cache });
+    if (!origins.has(origin)) return null;
+    const updates = { [CHECK_PREFIX + origin]: check };
+    if (dataUrl) updates[ICON_PREFIX + origin] = dataUrl;
+    await chrome.storage.local.set(updates);
     return dataUrl;
-  });
-}
-
-function deleteCachedIcon(origin) {
-  return queueCache(async () => {
-    const cache = await loadIconCache();
-    if (!Object.hasOwn(cache, origin)) return;
-    delete cache[origin];
-    await chrome.storage.local.set({ [ICON_CACHE_KEY]: cache });
   });
 }
 
 async function addOrEnsureFavorite(url, title) {
   const origin = toOrigin(url);
   if (!origin) return;
-  await queueFavorites(async () => {
-    const favs = await loadFavorites();
-    if (favs.some(f => f.url === origin)) return;
-    favs.push({ url: origin, title: title || origin });
-    await saveFavorites(favs);
+  await queueFavorites(async ({ favs, origins }) => {
+    if (origins.has(origin)) return;
+    await saveFavorites([...favs, { url: origin, title: title || origin }]);
   });
   await fetchAndCacheIcon(origin, url);
 }
 
 function reorderFavorites(orderedUrls) {
-  return queueFavorites(async () => {
-    const favs = await loadFavorites();
+  return queueFavorites(async ({ favs }) => {
     const remaining = new Map(favs.map(f => [f.url, f]));
     const resizedOrder = [];
     for (const url of orderedUrls) {
@@ -106,11 +110,10 @@ function reorderFavorites(orderedUrls) {
 }
 
 function deleteFavorite(url) {
-  return queueFavorites(async () => {
-    const favs = await loadFavorites();
+  return queueFavorites(async ({ favs }) => {
     const next = favs.filter(f => f.url !== url);
     if (next.length !== favs.length) await saveFavorites(next);
-    await deleteCachedIcon(url);
+    await chrome.storage.local.remove([ICON_PREFIX + url, CHECK_PREFIX + url]);
     return { ok: true, favorites: next };
   });
 }
@@ -129,12 +132,13 @@ function asDataUrl(mime, buffer) {
 }
 
 // Keep the timeout in force while the body is streaming, not just until headers arrive.
-async function fetchWithTimeout(url, read, timeoutMs = FETCH_TIMEOUT_MS) {
+async function fetchWithTimeout(url, read, timeoutMs = FETCH_TIMEOUT_MS, revalidate = false) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, {
       credentials: 'omit',
+      cache: revalidate ? 'no-cache' : 'default',
       referrerPolicy: 'no-referrer',
       signal: controller.signal
     });
@@ -189,13 +193,39 @@ function detectImageMimeFromBytes(bytes) {
   return IMAGE_SIGNATURES.find(([, signature]) => matches(signature))?.[0] ?? null;
 }
 
+// The worker cannot reliably decode SVGs. Verify raw fallback images before
+// replacing an existing icon. Serialize the short-lived offscreen documents.
+let decoding = Promise.resolve();
+function validateRawIcon(mime, buffer) {
+  const dataUrl = asDataUrl(mime, buffer);
+  const job = decoding.then(async () => {
+    const url = chrome.runtime.getURL('decode.html');
+    const open = chrome.runtime.getContexts
+      ? await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'], documentUrls: [url] })
+      : (await clients.matchAll()).filter(client => client.url === url);
+    if (!open.length) {
+      await chrome.offscreen.createDocument({
+        url, reasons: ['BLOBS'], justification: 'Check that a favicon blob can be displayed before caching it.'
+      });
+    }
+    try {
+      const valid = await chrome.runtime.sendMessage({ type: 'DECODE_ICON', dataUrl });
+      return valid ? dataUrl : null;
+    } finally {
+      await chrome.offscreen.closeDocument();
+    }
+  });
+  decoding = job.catch(() => {});
+  return job;
+}
+
 async function blobToCompactDataUrl(blob) {
   if (!blob?.size || blob.size > MAX_FETCH_BYTES) return null;
   const buffer = await blob.arrayBuffer();
   const bytes = new Uint8Array(buffer);
   const head = new TextDecoder().decode(bytes.subarray(0, 256)).trimStart().toLowerCase();
   const isSvg = /^<svg[\s>]|^<\?xml[\s\S]*<svg[\s>]/.test(head);
-  if (isSvg) return bytes.length <= MAX_RAW_ICON_BYTES ? asDataUrl('image/svg+xml', buffer) : null;
+  if (isSvg) return bytes.length <= MAX_RAW_ICON_BYTES ? validateRawIcon('image/svg+xml', buffer) : null;
   if (/^<(?:!doctype|html\b|head\b|body\b|\?xml)/.test(head)) return null;
   let bitmap;
   try {
@@ -213,20 +243,20 @@ async function blobToCompactDataUrl(blob) {
     return asDataUrl('image/png', await png.arrayBuffer());
   } catch {
     const mime = detectImageMimeFromBytes(bytes);
-    return mime && bytes.length <= MAX_RAW_ICON_BYTES ? asDataUrl(mime, buffer) : null;
+    return mime && bytes.length <= MAX_RAW_ICON_BYTES ? validateRawIcon(mime, buffer) : null;
   } finally {
     bitmap?.close();
   }
 }
 
-function fetchIconCandidate(url, timeoutMs) {
+function fetchIconCandidate(url, timeoutMs, revalidate) {
   if (/^data:image\//i.test(url) && url.length > MAX_FETCH_BYTES * 4) return null;
   return fetchWithTimeout(url, async response => {
     const bytes = await readBoundedBody(response, MAX_FETCH_BYTES);
     return bytes && blobToCompactDataUrl(new Blob([bytes], {
       type: response.headers.get('content-type') || ''
     }));
-  }, timeoutMs);
+  }, timeoutMs, revalidate);
 }
 
 function resolveIconUrl(href, baseUrl) {
@@ -242,7 +272,7 @@ function resolveIconUrl(href, baseUrl) {
 
 async function findTabFaviconUrl(origin, pageUrl) {
   const tabs = await chrome.tabs.query({}).catch(() => []);
-  const available = tabs.filter(tab => toOrigin(tab.url) === origin && tab.favIconUrl);
+  const available = tabs.filter(tab => !tab.incognito && toOrigin(tab.url) === origin && tab.favIconUrl);
   const prioritized = [available.find(tab => tab.url === pageUrl),
     available.find(tab => tab.active), ...available];
   for (const tab of prioritized) {
@@ -271,18 +301,22 @@ function extractIconLinksFromHtml(html, baseUrl) {
   return [...candidates].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([url]) => url);
 }
 
-async function fetchIconDataUrl(origin, pageUrl) {
+async function fetchIconDataUrl(origin, pageUrl, refresh = false, tabIcon = null) {
+  if (tabIcon) return fetchIconCandidate(tabIcon, FETCH_TIMEOUT_MS, true);
   const tried = new Set();
   async function tryIcon(url, timeoutMs) {
     if (!url || tried.has(url)) return null;
     tried.add(url);
-    return fetchIconCandidate(url, timeoutMs);
+    return fetchIconCandidate(url, timeoutMs, refresh);
   }
 
-  const fromTab = await tryIcon(await findTabFaviconUrl(origin, pageUrl));
-  if (fromTab) return fromTab;
-  const fromRoot = await tryIcon(`${origin}/favicon.ico`, 3000);
-  if (fromRoot) return fromRoot;
+  const rootIcon = `${origin}/favicon.ico`;
+  if (!refresh) {
+    const fromTab = await tryIcon(await findTabFaviconUrl(origin, pageUrl));
+    if (fromTab) return fromTab;
+    const fromRoot = await tryIcon(rootIcon, 3000);
+    if (fromRoot) return fromRoot;
+  }
 
   const links = await fetchWithTimeout(pageUrl, async response => {
     if (!/html/i.test(response.headers.get('content-type') || '')) {
@@ -291,32 +325,131 @@ async function fetchIconDataUrl(origin, pageUrl) {
     }
     const bytes = await readBoundedBody(response, MAX_HTML_BYTES, true);
     return extractIconLinksFromHtml(new TextDecoder().decode(bytes), response.url || pageUrl);
-  });
+  }, FETCH_TIMEOUT_MS, refresh);
   for (const url of links || []) {
     const dataUrl = await tryIcon(url);
     if (dataUrl) return dataUrl;
   }
 
+  // A refresh should discover new link targets and never replace a good icon
+  // with a stale or generic browser fallback when the site is unavailable.
+  if (refresh) return tryIcon(rootIcon, 3000);
   const local = new URL(chrome.runtime.getURL('/_favicon/'));
   local.searchParams.set('pageUrl', pageUrl);
   local.searchParams.set('size', '64');
   return tryIcon(local.href);
 }
 
-function fetchAndCacheIcon(origin, pageUrl, force = false) {
+// Compare icon locations without recording page paths, signed URLs or data URLs.
+async function sourceId(url) {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(url));
+  return arrayBufferToBase64(hash.slice(0, 12));
+}
+
+function isDue(check, now) {
+  if (check?.retryAt) return now >= check.retryAt;
+  return !check?.checkedAt || now - check.checkedAt >= ICON_TTL;
+}
+
+// Share the download limit across the alarm, open popups and bookmark imports.
+const waiting = [];
+let activeDownloads = 0;
+async function downloadIcon(origin, pageUrl, refresh, tabIcon) {
+  if (activeDownloads < MAX_DOWNLOADS) activeDownloads++;
+  else await new Promise(resolve => waiting.push(resolve));
+  try {
+    if (!await queueFavorites(({ origins }) => origins.has(origin))) return null;
+    return await fetchIconDataUrl(origin, pageUrl, refresh, tabIcon);
+  } finally {
+    if (waiting.length) waiting.shift()();
+    else activeDownloads--;
+  }
+}
+
+function fetchAndCacheIcon(origin, pageUrl, mode = 'missing', tabIcon = null) {
   if (toOrigin(origin) !== origin || !origin) return Promise.resolve(null);
   pageUrl = toOrigin(pageUrl) === origin ? pageUrl : origin;
   if (inFlightIconFetches.has(origin)) return inFlightIconFetches.get(origin);
   const request = (async () => {
-    if (!(await loadFavorites()).some(f => f.url === origin)) return null;
-    const cached = (await loadIconCache())[origin];
-    if (!force && typeof cached === 'string' && cached.startsWith('data:image/')) return cached;
-    const dataUrl = await fetchIconDataUrl(origin, pageUrl);
-    return dataUrl ? setCachedIcon(origin, dataUrl) : null;
+    if (!await queueFavorites(({ origins }) => origins.has(origin))) return null;
+    if (mode === 'missing') {
+      const key = ICON_PREFIX + origin;
+      const cached = (await chrome.storage.local.get(key))[key];
+      if (typeof cached === 'string' && cached.startsWith('data:image/')) return cached;
+    }
+    const key = CHECK_PREFIX + origin;
+    const previous = (await chrome.storage.local.get(key))[key];
+    const now = Date.now();
+    const source = tabIcon ? await sourceId(tabIcon) : null;
+    if (mode === 'scheduled' && !isDue(previous, now)) return null;
+    if (mode === 'visit') {
+      if (previous?.failedSource === source && previous.retryAt > now) return null;
+      if (previous?.source === source && now - previous.checkedAt < DAY) return null;
+    }
+    if (mode === 'repair' && previous?.retryAt > now) return null;
+
+    const dataUrl = await downloadIcon(origin, pageUrl, mode !== 'missing', tabIcon);
+    const check = dataUrl
+      ? { checkedAt: Date.now(), source }
+      : { ...previous, failedSource: source, retryAt: Date.now() + DAY };
+    return setCachedIcon(origin, dataUrl, check);
   })().finally(() => inFlightIconFetches.delete(origin));
   inFlightIconFetches.set(origin, request);
   return request;
 }
+
+// If a newer tab icon arrives during a download, follow up with the latest one.
+const latestTabIcons = new Map();
+async function syncTabIcon(origin, icon) {
+  const busy = latestTabIcons.has(origin);
+  latestTabIcons.set(origin, icon);
+  if (busy) return;
+  try {
+    while (true) {
+      if (inFlightIconFetches.has(origin)) await inFlightIconFetches.get(origin);
+      const latest = latestTabIcons.get(origin);
+      await fetchAndCacheIcon(origin, origin, 'visit', latest);
+      if (latestTabIcons.get(origin) === latest) break;
+    }
+  } finally {
+    latestTabIcons.delete(origin);
+  }
+}
+
+chrome.tabs.onUpdated.addListener((_id, change, tab) => {
+  if (tab.incognito || (!change.favIconUrl && change.status !== 'complete')) return;
+  const origin = toOrigin(tab.url);
+  if (!origin || (favoritesState && !favoritesState.origins.has(origin))) return;
+  const icon = resolveIconUrl(change.favIconUrl || tab.favIconUrl, tab.url);
+  if (icon) void syncTabIcon(origin, icon).catch(logStorageError);
+});
+
+async function maintainIcons() {
+  const origins = await queueFavorites(({ origins }) => [...origins]);
+  if (!origins.length) return;
+  const checks = await chrome.storage.local.get(origins.map(url => CHECK_PREFIX + url));
+  const now = Date.now();
+  const due = origins.filter(url => isDue(checks[CHECK_PREFIX + url], now));
+  const priority = url => {
+    const check = checks[CHECK_PREFIX + url];
+    return check?.retryAt || check?.checkedAt || 0;
+  };
+  due.sort((a, b) => priority(a) - priority(b));
+  await Promise.all(due.slice(0, BATCH_SIZE).map(origin =>
+    fetchAndCacheIcon(origin, origin, 'scheduled').catch(logStorageError)));
+}
+
+chrome.alarms.onAlarm.addListener(alarm => {
+  if (alarm.name === MAINTENANCE_ALARM) return maintainIcons().catch(logStorageError);
+});
+
+async function ensureMaintenanceAlarm() {
+  if (!await chrome.alarms.get(MAINTENANCE_ALARM)) {
+    await chrome.alarms.create(MAINTENANCE_ALARM, { delayInMinutes: 5, periodInMinutes: 30 });
+  }
+}
+void ensureMaintenanceAlarm().catch(logStorageError);
+chrome.runtime.onStartup.addListener(() => ensureMaintenanceAlarm().catch(logStorageError));
 
 function logStorageError(error) {
   console.warn('Site Favorites:', error);
@@ -329,20 +462,12 @@ chrome.bookmarks.onChanged.addListener((_id, changes) => {
   return addOrEnsureFavorite(changes?.url, changes?.title).catch(logStorageError);
 });
 
-chrome.runtime.onInstalled.addListener(() => queueFavorites(async () => {
-  const stored = await readStorage(STORAGE_KEY, null, Array.isArray);
-  if (!stored) await saveFavorites([]);
-  const origins = new Set((stored || []).map(f => f.url));
-  await queueCache(async () => {
-    const cache = await readStorage(ICON_CACHE_KEY, null, isCache);
-    const keys = Object.keys(cache || {});
-    const kept = keys.filter(origin => origins.has(origin));
-    if (!cache || kept.length !== keys.length) {
-      await chrome.storage.local.set({
-        [ICON_CACHE_KEY]: Object.fromEntries(kept.map(origin => [origin, cache[origin]]))
-      });
-    }
-  });
+chrome.runtime.onInstalled.addListener(() => queueFavorites(async ({ origins }) => {
+  const local = chrome.storage.local;
+  const keys = local.getKeys ? await local.getKeys() : Object.keys(await local.get(null));
+  const stale = keys.filter(key => [ICON_PREFIX, CHECK_PREFIX].some(prefix =>
+    key.startsWith(prefix) && !origins.has(key.slice(prefix.length))));
+  if (stale.length) await local.remove(stale);
 }).catch(logStorageError));
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
@@ -350,7 +475,8 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   let action;
   switch (message?.type) {
     case 'CACHE_ICON':
-      action = fetchAndCacheIcon(message.origin, message.pageUrl, Boolean(message.force))
+      action = fetchAndCacheIcon(message.origin, message.pageUrl,
+        message.repair ? 'repair' : message.force ? 'force' : 'missing')
         .then(dataUrl => ({ ok: Boolean(dataUrl), dataUrl }));
       break;
     case 'REORDER_FAVORITES':

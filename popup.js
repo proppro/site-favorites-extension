@@ -1,13 +1,14 @@
 const panel = document.getElementById('panel');
 const grid = document.getElementById('grid');
-const tpl = document.getElementById('fav-tpl');
+const itemTemplate = document.getElementById('fav-tpl').content.querySelector('.fav-item');
 const STORAGE_KEY = 'favorites';
-const ICON_CACHE_KEY = 'iconCache';
+const ICON_PREFIX = 'icon:';
 const GRID_COLS = 5;
 const DRAG_THRESHOLD = 5;
 const HOLD_GRACE_MS = 135;
 const HOLD_DELETE_MS = 900;
 const requestedOrigins = new Set();
+const itemsByUrl = new Map();
 const letterIcons = new Map();
 const moves = new WeakMap();
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -18,12 +19,6 @@ let renderVersion = 0;
 
 function hostname(url) {
   try { return new URL(url).hostname; } catch { return ''; }
-}
-
-async function loadState() {
-  const state = await chrome.storage.local.get([STORAGE_KEY, ICON_CACHE_KEY]);
-  return { favs: Array.isArray(state[STORAGE_KEY]) ? state[STORAGE_KEY] : [],
-    iconCache: state[ICON_CACHE_KEY] || {} };
 }
 
 function generateLetterIcon(host) {
@@ -37,51 +32,79 @@ function generateLetterIcon(host) {
   return letterIcons.get(letter);
 }
 
-function setIconSource(img, src, host) {
+function requestIcon(url, repair = false) {
+  if (requestedOrigins.has(url)) return;
+  requestedOrigins.add(url);
+  chrome.runtime.sendMessage({ type: 'CACHE_ICON', origin: url, pageUrl: url, repair }).catch(() => {});
+}
+
+function setIconSource(img, src, host, url) {
   if (img.getAttribute('src') === src) return;
   img.onerror = () => {
     img.onerror = null;
     img.src = generateLetterIcon(host);
+    if (url && img.isConnected) requestIcon(url, true);
   };
   img.src = src;
 }
 
-function applyIconToImg(img, url, iconCache, requestMissing = true) {
+function applyIconToImg(img, url, cached, requestMissing = true) {
   const host = hostname(url);
-  const cached = iconCache[url];
   const validCached = typeof cached === 'string' && cached.startsWith('data:image/') ? cached : null;
-  setIconSource(img, validCached || generateLetterIcon(host), host);
-  if (!requestMissing || validCached || requestedOrigins.has(url)) return;
-  requestedOrigins.add(url);
-  // The worker publishes success through storage.onChanged and deduplicates ongoing fetches.
-  chrome.runtime.sendMessage({ type: 'CACHE_ICON', origin: url, pageUrl: url }).catch(() => {});
+  setIconSource(img, validCached || generateLetterIcon(host), host, validCached && url);
+  if (requestMissing && !validCached) requestIcon(url);
 }
 
 function openFavorite(url) {
   chrome.tabs.create({ url }).then(() => window.close()).catch(console.warn);
 }
 
-async function render() {
+async function render(favs) {
   const version = ++renderVersion;
   try {
-    const { favs, iconCache } = await loadState();
+    // On a list update, existing buttons already have their icons.
+    let state;
+    if (Array.isArray(favs)) {
+      const keys = favs.filter(f => !itemsByUrl.has(f.url)).map(f => ICON_PREFIX + f.url);
+      state = keys.length ? await chrome.storage.local.get(keys) : {};
+    } else {
+      state = await chrome.storage.local.get(null);
+      favs = Array.isArray(state[STORAGE_KEY]) ? state[STORAGE_KEY] : [];
+    }
     if (version !== renderVersion) return;
     if (dragState || suppressNextFavRender) {
       favoritesDirty = true;
       return;
     }
     favoritesDirty = false;
-    const fragment = document.createDocumentFragment();
-    for (const favorite of favs) {
-      const node = tpl.content.cloneNode(true);
-      const item = node.querySelector('.fav-item');
-      item.dataset.url = favorite.url;
-      item.title = favorite.title || hostname(favorite.url) || favorite.url;
-      item.setAttribute('aria-label', item.title);
-      applyIconToImg(node.querySelector('.fav-icon'), favorite.url, iconCache);
-      fragment.appendChild(node);
+    const urls = new Set(favs.map(f => f.url));
+    for (const [url, item] of itemsByUrl) {
+      if (urls.has(url)) continue;
+      item.remove();
+      itemsByUrl.delete(url);
+      requestedOrigins.delete(url);
     }
-    grid.replaceChildren(fragment);
+    let cursor = grid.firstElementChild;
+    const tail = document.createDocumentFragment();
+    for (const { url, title } of favs) {
+      let item = itemsByUrl.get(url);
+      if (!item) {
+        item = itemTemplate.cloneNode(true);
+        item.dataset.url = url;
+        itemsByUrl.set(url, item);
+        // The popup can open while the worker is migrating v1.4 data.
+        applyIconToImg(item.querySelector('.fav-icon'), url, state[ICON_PREFIX + url] ?? state.iconCache?.[url]);
+      }
+      const label = title || hostname(url) || url;
+      if (item.title !== label) {
+        item.title = label;
+        item.setAttribute('aria-label', label);
+      }
+      if (!cursor) tail.appendChild(item);
+      else if (item !== cursor) grid.insertBefore(item, cursor);
+      else cursor = cursor.nextElementSibling;
+    }
+    if (tail.firstChild) grid.appendChild(tail);
   } catch (error) {
     console.warn('Site Favorites:', error);
   }
@@ -210,16 +233,22 @@ function animateSiblings(siblings, first) {
   });
 }
 
-function moveToSlot(gridEl, item, index, animate) {
-  const siblings = [...gridEl.children].filter(el => el !== item);
+function moveToSlot(item, from, to, animate) {
+  const children = grid.children;
+  const before = children[from < to ? to + 1 : to] || null;
+  const siblings = [];
+  for (let i = Math.min(from, to); i <= Math.max(from, to); i++) {
+    if (i !== from) siblings.push(children[i]);
+  }
   const first = animate ? siblings.map(el => el.getBoundingClientRect()) : [];
   for (const el of siblings) moves.get(el)?.cancel();
-  gridEl.insertBefore(item, siblings[index] || null);
+  grid.insertBefore(item, before);
   if (animate) animateSiblings(siblings, first);
 }
 
 function removeItemAnimated(item) {
-  const siblings = [...grid.children].filter(el => el !== item);
+  const siblings = [];
+  for (let el = item.nextElementSibling; el; el = el.nextElementSibling) siblings.push(el);
   const animate = !reducedMotion.matches && siblings.length > 0;
   const first = animate ? siblings.map(el => el.getBoundingClientRect()) : [];
   for (const el of siblings) moves.get(el)?.cancel();
@@ -235,7 +264,7 @@ function updateDragSlot(state) {
   const target = targetSlotIndex(state.x, state.y, grid.getBoundingClientRect(),
     state.item.offsetWidth, gap, total);
   if (target === state.currentIndex) return;
-  moveToSlot(grid, state.item, target, !reducedMotion.matches);
+  moveToSlot(state.item, state.currentIndex, target, !reducedMotion.matches);
   state.currentIndex = target;
 }
 
@@ -305,6 +334,8 @@ async function saveDragOrder() {
 async function deleteFavoriteItem(item) {
   const url = item.dataset.url;
   removeItemAnimated(item);
+  itemsByUrl.delete(url);
+  requestedOrigins.delete(url);
   const remainingUrls = [...grid.children].map(el => el.dataset.url);
   suppressNextFavRender = true;
   try {
@@ -382,17 +413,16 @@ panel.addEventListener('scroll', () => {
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
-  if (changes[ICON_CACHE_KEY]) {
-    const { newValue = {}, oldValue = {} } = changes[ICON_CACHE_KEY];
-    for (const item of grid.children) {
-      const url = item.dataset.url;
-      if (oldValue[url] !== newValue[url]) applyIconToImg(item.querySelector('.fav-icon'), url, newValue, false);
-    }
+  for (const [key, change] of Object.entries(changes)) {
+    if (!key.startsWith(ICON_PREFIX)) continue;
+    const url = key.slice(ICON_PREFIX.length);
+    const item = itemsByUrl.get(url);
+    if (item) applyIconToImg(item.querySelector('.fav-icon'), url, change.newValue, false);
   }
   if (changes[STORAGE_KEY]) {
     if (suppressNextFavRender && sameOrder(changes[STORAGE_KEY].newValue, [...grid.children].map(el => el.dataset.url))) return;
     if (dragState || suppressNextFavRender) favoritesDirty = true;
-    else void render();
+    else void render(changes[STORAGE_KEY].newValue);
   }
 });
 
