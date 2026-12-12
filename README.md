@@ -8,11 +8,11 @@ A lightweight Chrome Extension (Manifest V3) that turns your bookmarked websites
 
 ## Features
 
-- **Auto-Collect from Bookmarks**: Automatically captures newly created or updated HTTP/HTTPS bookmarks by origin (`chrome.bookmarks`), keeping earlier favorites first.
+- **Two bookmark modes** let you collect new sites independently or follow all Chrome bookmarks.
 - **5-Column Tray Layout**: Compact 5-icons-per-row grid with a subtle frosted glass backdrop and automatic light/dark theme adaptation.
 - **Instant Local Icon Cache**: Automatically fetches site favicons in the background (from active tabs, `/favicon.ico`, page `<link>` tags, or Chrome's built-in `_favicon` cache) and stores compact Base64 icons locally in `chrome.storage.local` for instant offline rendering.
 - **Smooth Drag-and-Drop Reordering**: Drag icons freely across rows with smooth FLIP animations; custom order persists automatically.
-- **Hold-to-Delete (Frost Dissolve)**: Press and hold any icon in place for 0.9s to dissolve and remove it with a subtle frost-poof animation—no context menus or extra UI clutter.
+- **Hold to remove or hide** an icon in place for 0.9s. The panel keeps its original layout and gestures.
 - **Automatic icon maintenance** keeps the last working image during refresh and retries failed checks.
 
 ## Installation (Developer Mode)
@@ -27,12 +27,26 @@ A lightweight Chrome Extension (Manifest V3) that turns your bookmarked websites
 
 ## Usage
 
-- **Add a site**: Bookmark any webpage in Chrome—its site icon is automatically added to the panel.
+Right-click the **extension icon in Chrome's toolbar** and open **同步模式**. Version 1.6 uses the `contextMenus` permission only for this toolbar menu. The selection is saved locally.
+
+| Menu choice | Sites shown | Hold for 0.9 seconds |
+| --- | --- | --- |
+| 独立收藏（默认） | Your existing panel plus sites bookmarked or given a new URL while this mode is active | Remove the site from the independent list |
+| 同步浏览器书签 | Existing and new HTTP(S) bookmarks from all folders, grouped by origin | Hide the site in this mode |
+| 恢复所有隐藏的网站 | Restore hidden sites to their saved positions in sync mode | |
+
+Sync is one-way. The extension never edits, moves or deletes Chrome bookmarks. When several bookmarks share an origin, the first supplies the title. Removing the last bookmark removes the site from the synced list. Bookmarks from different subdomains, protocols or non-default ports count as separate sites.
+
+Each mode keeps its own order. Switching back to independent mode restores its previous list. Selecting sync again checks the current bookmark tree and retains the order and hidden state of sites still present. The extension handles ordinary bookmark edits incrementally and reconciles the tree after imports, folder deletions and browser startup. A worker restart rebuilds its in-memory index on the next bookmark edit.
+
+- **Add a site** by bookmarking an HTTP(S) page in Chrome.
 - **Open a site**: Click any icon to open its homepage in a new tab.
 - **Reorder**: Drag icons freely across the 5-column grid.
-- **Remove**: Press and hold an icon in place for 0.9s until it dissolves; release early or start dragging to cancel.
+- **Remove or hide** by holding an icon until it dissolves. Release early or start dragging to cancel.
 
 ### Icon cache
+
+Both modes share the per-site cache. For missing synced icons the extension tries Chrome's local favicon for the bookmarked page first, then the tab icon and website. It uses the site origin for network fallback instead of fetching the full bookmarked path. Opening a large synced list requests missing icons near the visible rows as you scroll.
 
 Since 1.4.1, each icon has its own `icon:<origin>` key. The worker copies icons for saved favorites before removing the old `iconCache` object. An interrupted migration retries on the next storage operation. Keep the same extension ID when upgrading to retain local data.
 
@@ -49,7 +63,8 @@ The extension uses the `alarms` permission for scheduling and `offscreen` to tes
 ```text
 site-favorites-extension/
 ├── manifest.json       # Extension manifest (MV3)
-├── background.js       # Bookmark listener, serialized writes, and per-site icon cache
+├── background.js       # Serialized writes, mode-specific storage and shared icon cache
+├── bookmarks.js        # Toolbar menu, bookmark index and one-way synchronization
 ├── decode.html / .js   # Offscreen image decoding
 ├── popup.html          # Tray popup markup
 ├── popup.css           # Windows 11 tray-inspired styling with light/dark support
@@ -71,6 +86,7 @@ $env:NODE_PATH = "$check/node_modules"
 & "$check/node_modules/.bin/playwright.cmd" install chromium --no-shell
 node tests/extension.cjs
 node tests/maintenance.cjs
+node tests/sync.cjs
 node tests/benchmark.cjs "$check/base"
 ```
 

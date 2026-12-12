@@ -1,5 +1,7 @@
 // Manifest V3 worker: bookmark order and icon cache are written only here.
 const STORAGE_KEY = 'favorites';
+const SYNC_KEY = 'syncedFavorites';
+const MODE_KEY = 'syncEnabled';
 const ICON_PREFIX = 'icon:';
 const CHECK_PREFIX = 'iconCheck:';
 const MAINTENANCE_ALARM = 'refresh-icons';
@@ -32,20 +34,26 @@ function toOrigin(url) {
   }
 }
 
-function indexFavorites(favs) {
-  return { favs, origins: new Set(favs.map(f => f.url)) };
+function indexFavorites(independent, synced, sync) {
+  const favs = sync ? synced.filter(f => !f.hidden) : independent;
+  const origins = new Map(favs.map(f => [f.url, f]));
+  const allOrigins = new Set(independent.map(f => f.url));
+  for (const site of synced) allOrigins.add(site.url);
+  return { independent, synced, sync, favs, origins, allOrigins };
 }
 
 async function loadFavorites() {
   if (favoritesState) return favoritesState;
-  const { favorites, iconCache } = await chrome.storage.local.get([STORAGE_KEY, 'iconCache']);
-  const state = indexFavorites(Array.isArray(favorites) ? favorites : []);
+  const { favorites, syncedFavorites, syncEnabled, iconCache } =
+    await chrome.storage.local.get([STORAGE_KEY, SYNC_KEY, MODE_KEY, 'iconCache']);
+  const state = indexFavorites(Array.isArray(favorites) ? favorites : [],
+    Array.isArray(syncedFavorites) ? syncedFavorites : [], syncEnabled === true);
   if (!Array.isArray(favorites)) await chrome.storage.local.set({ [STORAGE_KEY]: [] });
 
   // Upgrade v1.4 and earlier. If interrupted, retry on the next worker start.
   if (iconCache !== undefined) {
     const icons = {};
-    for (const origin of state.origins) {
+    for (const origin of state.allOrigins) {
       const value = iconCache?.[origin];
       if (typeof value === 'string') icons[ICON_PREFIX + origin] = value;
     }
@@ -56,13 +64,24 @@ async function loadFavorites() {
   return state;
 }
 
-async function saveFavorites(favs) {
-  await chrome.storage.local.set({ [STORAGE_KEY]: favs });
-  favoritesState = indexFavorites(favs);
+async function saveLists(state, updates) {
+  const next = indexFavorites(updates[STORAGE_KEY] ?? state.independent,
+    updates[SYNC_KEY] ?? state.synced, updates[MODE_KEY] ?? state.sync);
+  await chrome.storage.local.set(updates);
+  favoritesState = next;
+  const stale = [];
+  for (const origin of state.allOrigins) {
+    if (!next.allOrigins.has(origin)) stale.push(ICON_PREFIX + origin, CHECK_PREFIX + origin);
+  }
+  // The mode switch is already committed. Retry any failed cleanup on install.
+  if (stale.length) await chrome.storage.local.remove(stale).catch(logStorageError);
+  return next;
 }
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes[STORAGE_KEY]) favoritesState = undefined;
+  if (area === 'local' && (changes[STORAGE_KEY] || changes[SYNC_KEY] || changes[MODE_KEY])) {
+    favoritesState = undefined;
+  }
 });
 
 // Serialize membership checks with writes, but never hold the queue during network I/O.
@@ -83,18 +102,10 @@ function setCachedIcon(origin, dataUrl, check = { checkedAt: Date.now() }) {
   });
 }
 
-async function addOrEnsureFavorite(url, title) {
-  const origin = toOrigin(url);
-  if (!origin) return;
-  await queueFavorites(async ({ favs, origins }) => {
-    if (origins.has(origin)) return;
-    await saveFavorites([...favs, { url: origin, title: title || origin }]);
-  });
-  await fetchAndCacheIcon(origin, url);
-}
-
-function reorderFavorites(orderedUrls) {
-  return queueFavorites(async ({ favs }) => {
+function reorderFavorites(orderedUrls, sync = false) {
+  return queueFavorites(async state => {
+    if (state.sync !== sync) return { ok: false };
+    const { favs } = state;
     const remaining = new Map(favs.map(f => [f.url, f]));
     const resizedOrder = [];
     for (const url of orderedUrls) {
@@ -104,17 +115,22 @@ function reorderFavorites(orderedUrls) {
       }
     }
     const next = resizedOrder.concat([...remaining.values()]);
-    await saveFavorites(next);
+    // Hidden sites keep their slots when the visible buttons are reordered.
+    let i = 0;
+    await saveLists(state, sync
+      ? { [SYNC_KEY]: state.synced.map(f => f.hidden ? f : next[i++]) }
+      : { [STORAGE_KEY]: next });
     return { ok: true, favorites: next };
   });
 }
 
-function deleteFavorite(url) {
-  return queueFavorites(async ({ favs }) => {
-    const next = favs.filter(f => f.url !== url);
-    if (next.length !== favs.length) await saveFavorites(next);
-    await chrome.storage.local.remove([ICON_PREFIX + url, CHECK_PREFIX + url]);
-    return { ok: true, favorites: next };
+function deleteFavorite(url, sync = false) {
+  return queueFavorites(async state => {
+    if (state.sync !== sync) return { ok: false };
+    const next = await saveLists(state, sync
+      ? { [SYNC_KEY]: state.synced.map(f => f.url === url ? { ...f, hidden: true } : f) }
+      : { [STORAGE_KEY]: state.favs.filter(f => f.url !== url) });
+    return { ok: true, favorites: next.favs };
   });
 }
 
@@ -301,7 +317,24 @@ function extractIconLinksFromHtml(html, baseUrl) {
   return [...candidates].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([url]) => url);
 }
 
-async function fetchIconDataUrl(origin, pageUrl, refresh = false, tabIcon = null) {
+function chromeIconUrl(pageUrl) {
+  const local = new URL(chrome.runtime.getURL('/_favicon/'));
+  local.searchParams.set('pageUrl', pageUrl);
+  local.searchParams.set('size', '64');
+  return local.href;
+}
+
+let defaultChromeIcon;
+async function readBookmarkIcon(origin, id) {
+  const [node] = await chrome.bookmarks.get(id).catch(() => []);
+  const pageUrl = toOrigin(node?.url) === origin ? node.url : origin;
+  // Chrome also returns a successful image response for its default globe.
+  defaultChromeIcon ??= fetchIconCandidate(chromeIconUrl('https://empty.invalid/'));
+  const icon = await fetchIconCandidate(chromeIconUrl(pageUrl));
+  return icon && icon !== await defaultChromeIcon ? icon : null;
+}
+
+async function fetchIconDataUrl(origin, pageUrl, refresh = false, tabIcon = null, bookmarkId) {
   if (tabIcon) return fetchIconCandidate(tabIcon, FETCH_TIMEOUT_MS, true);
   const tried = new Set();
   async function tryIcon(url, timeoutMs) {
@@ -312,6 +345,10 @@ async function fetchIconDataUrl(origin, pageUrl, refresh = false, tabIcon = null
 
   const rootIcon = `${origin}/favicon.ico`;
   if (!refresh) {
+    if (bookmarkId) {
+      const local = await readBookmarkIcon(origin, bookmarkId);
+      if (local) return local;
+    }
     const fromTab = await tryIcon(await findTabFaviconUrl(origin, pageUrl));
     if (fromTab) return fromTab;
     const fromRoot = await tryIcon(rootIcon, 3000);
@@ -334,10 +371,7 @@ async function fetchIconDataUrl(origin, pageUrl, refresh = false, tabIcon = null
   // A refresh should discover new link targets and never replace a good icon
   // with a stale or generic browser fallback when the site is unavailable.
   if (refresh) return tryIcon(rootIcon, 3000);
-  const local = new URL(chrome.runtime.getURL('/_favicon/'));
-  local.searchParams.set('pageUrl', pageUrl);
-  local.searchParams.set('size', '64');
-  return tryIcon(local.href);
+  return bookmarkId ? null : tryIcon(chromeIconUrl(pageUrl));
 }
 
 // Compare icon locations without recording page paths, signed URLs or data URLs.
@@ -358,8 +392,9 @@ async function downloadIcon(origin, pageUrl, refresh, tabIcon) {
   if (activeDownloads < MAX_DOWNLOADS) activeDownloads++;
   else await new Promise(resolve => waiting.push(resolve));
   try {
-    if (!await queueFavorites(({ origins }) => origins.has(origin))) return null;
-    return await fetchIconDataUrl(origin, pageUrl, refresh, tabIcon);
+    const site = await queueFavorites(({ origins }) => origins.get(origin));
+    if (!site) return null;
+    return await fetchIconDataUrl(origin, pageUrl, refresh, tabIcon, site.bookmarkId);
   } finally {
     if (waiting.length) waiting.shift()();
     else activeDownloads--;
@@ -371,11 +406,15 @@ function fetchAndCacheIcon(origin, pageUrl, mode = 'missing', tabIcon = null) {
   pageUrl = toOrigin(pageUrl) === origin ? pageUrl : origin;
   if (inFlightIconFetches.has(origin)) return inFlightIconFetches.get(origin);
   const request = (async () => {
-    if (!await queueFavorites(({ origins }) => origins.has(origin))) return null;
-    if (mode === 'missing') {
+    const site = await queueFavorites(({ origins }) => origins.get(origin));
+    if (!site) return null;
+    let missing = mode === 'missing';
+    if (missing || (mode === 'scheduled' && site.bookmarkId)) {
       const key = ICON_PREFIX + origin;
       const cached = (await chrome.storage.local.get(key))[key];
-      if (typeof cached === 'string' && cached.startsWith('data:image/')) return cached;
+      const valid = typeof cached === 'string' && cached.startsWith('data:image/');
+      if (missing && valid) return cached;
+      missing = !valid;
     }
     const key = CHECK_PREFIX + origin;
     const previous = (await chrome.storage.local.get(key))[key];
@@ -388,7 +427,7 @@ function fetchAndCacheIcon(origin, pageUrl, mode = 'missing', tabIcon = null) {
     }
     if (mode === 'repair' && previous?.retryAt > now) return null;
 
-    const dataUrl = await downloadIcon(origin, pageUrl, mode !== 'missing', tabIcon);
+    const dataUrl = await downloadIcon(origin, pageUrl, !missing, tabIcon);
     const check = dataUrl
       ? { checkedAt: Date.now(), source }
       : { ...previous, failedSource: source, retryAt: Date.now() + DAY };
@@ -425,7 +464,7 @@ chrome.tabs.onUpdated.addListener((_id, change, tab) => {
 });
 
 async function maintainIcons() {
-  const origins = await queueFavorites(({ origins }) => [...origins]);
+  const origins = await queueFavorites(({ origins }) => [...origins.keys()]);
   if (!origins.length) return;
   const checks = await chrome.storage.local.get(origins.map(url => CHECK_PREFIX + url));
   const now = Date.now();
@@ -455,18 +494,15 @@ function logStorageError(error) {
   console.warn('Site Favorites:', error);
 }
 
-chrome.bookmarks.onCreated.addListener((_id, bookmark) => {
-  return addOrEnsureFavorite(bookmark?.url, bookmark?.title).catch(logStorageError);
-});
-chrome.bookmarks.onChanged.addListener((_id, changes) => {
-  return addOrEnsureFavorite(changes?.url, changes?.title).catch(logStorageError);
-});
+importScripts('bookmarks.js');
 
-chrome.runtime.onInstalled.addListener(() => queueFavorites(async ({ origins }) => {
+chrome.runtime.onInstalled.addListener(() => queueFavorites(async state => {
+  await createModeMenu(state.sync);
+  const { allOrigins } = state.sync ? await rebuildSynced(state) : state;
   const local = chrome.storage.local;
   const keys = local.getKeys ? await local.getKeys() : Object.keys(await local.get(null));
   const stale = keys.filter(key => [ICON_PREFIX, CHECK_PREFIX].some(prefix =>
-    key.startsWith(prefix) && !origins.has(key.slice(prefix.length))));
+    key.startsWith(prefix) && !allOrigins.has(key.slice(prefix.length))));
   if (stale.length) await local.remove(stale);
 }).catch(logStorageError));
 
@@ -481,11 +517,11 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       break;
     case 'REORDER_FAVORITES':
       if (!Array.isArray(message.orderedUrls)) return;
-      action = reorderFavorites(message.orderedUrls);
+      action = reorderFavorites(message.orderedUrls, message.sync);
       break;
     case 'DELETE_FAVORITE':
       if (typeof message.url !== 'string') return;
-      action = deleteFavorite(message.url);
+      action = deleteFavorite(message.url, message.sync);
       break;
     default:
       return;

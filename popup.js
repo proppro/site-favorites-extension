@@ -2,6 +2,8 @@ const panel = document.getElementById('panel');
 const grid = document.getElementById('grid');
 const itemTemplate = document.getElementById('fav-tpl').content.querySelector('.fav-item');
 const STORAGE_KEY = 'favorites';
+const SYNC_KEY = 'syncedFavorites';
+const MODE_KEY = 'syncEnabled';
 const ICON_PREFIX = 'icon:';
 const GRID_COLS = 5;
 const DRAG_THRESHOLD = 5;
@@ -16,6 +18,17 @@ let dragState = null;
 let suppressNextFavRender = false;
 let favoritesDirty = false;
 let renderVersion = 0;
+let syncEnabled = false;
+
+// A first sync can add thousands of sites. Only request missing icons near
+// the visible rows, keeping the existing grid and drag positions intact.
+const nearbyIcons = new IntersectionObserver(entries => {
+  for (const { target, isIntersecting } of entries) {
+    if (!isIntersecting) continue;
+    nearbyIcons.unobserve(target);
+    if (target.isConnected && target.dataset.missing) requestIcon(target.closest('.fav-item').dataset.url);
+  }
+}, { root: panel, rootMargin: '150px 0px' });
 
 function hostname(url) {
   try { return new URL(url).hostname; } catch { return ''; }
@@ -49,10 +62,16 @@ function setIconSource(img, src, host, url) {
 }
 
 function applyIconToImg(img, url, cached, requestMissing = true) {
+  nearbyIcons.unobserve(img);
+  delete img.dataset.missing;
   const host = hostname(url);
   const validCached = typeof cached === 'string' && cached.startsWith('data:image/') ? cached : null;
   setIconSource(img, validCached || generateLetterIcon(host), host, validCached && url);
-  if (requestMissing && !validCached) requestIcon(url);
+  if (!requestMissing || validCached) return;
+  if (syncEnabled) {
+    img.dataset.missing = '1';
+    nearbyIcons.observe(img);
+  } else requestIcon(url);
 }
 
 function openFavorite(url) {
@@ -63,23 +82,30 @@ async function render(favs) {
   const version = ++renderVersion;
   try {
     // On a list update, existing buttons already have their icons.
-    let state;
-    if (Array.isArray(favs)) {
-      const keys = favs.filter(f => !itemsByUrl.has(f.url)).map(f => ICON_PREFIX + f.url);
-      state = keys.length ? await chrome.storage.local.get(keys) : {};
-    } else {
-      state = await chrome.storage.local.get(null);
-      favs = Array.isArray(state[STORAGE_KEY]) ? state[STORAGE_KEY] : [];
+    let legacy;
+    let sync = syncEnabled;
+    if (!Array.isArray(favs)) {
+      const lists = await chrome.storage.local.get([STORAGE_KEY, SYNC_KEY, MODE_KEY, 'iconCache']);
+      if (version !== renderVersion) return;
+      sync = lists[MODE_KEY] === true;
+      const list = lists[sync ? SYNC_KEY : STORAGE_KEY];
+      favs = Array.isArray(list) ? list : [];
+      legacy = lists.iconCache;
     }
+    if (sync) favs = favs.filter(f => !f.hidden);
+    const keys = favs.filter(f => !itemsByUrl.has(f.url)).map(f => ICON_PREFIX + f.url);
+    const state = keys.length ? await chrome.storage.local.get(keys) : {};
     if (version !== renderVersion) return;
     if (dragState || suppressNextFavRender) {
       favoritesDirty = true;
       return;
     }
     favoritesDirty = false;
+    syncEnabled = sync;
     const urls = new Set(favs.map(f => f.url));
     for (const [url, item] of itemsByUrl) {
       if (urls.has(url)) continue;
+      nearbyIcons.unobserve(item.querySelector('.fav-icon'));
       item.remove();
       itemsByUrl.delete(url);
       requestedOrigins.delete(url);
@@ -93,7 +119,7 @@ async function render(favs) {
         item.dataset.url = url;
         itemsByUrl.set(url, item);
         // The popup can open while the worker is migrating v1.4 data.
-        applyIconToImg(item.querySelector('.fav-icon'), url, state[ICON_PREFIX + url] ?? state.iconCache?.[url]);
+        applyIconToImg(item.querySelector('.fav-icon'), url, state[ICON_PREFIX + url] ?? legacy?.[url]);
       }
       const label = title || hostname(url) || url;
       if (item.title !== label) {
@@ -320,7 +346,7 @@ async function saveDragOrder() {
   const orderedUrls = [...grid.children].map(el => el.dataset.url);
   suppressNextFavRender = true;
   try {
-    const result = await chrome.runtime.sendMessage({ type: 'REORDER_FAVORITES', orderedUrls });
+    const result = await chrome.runtime.sendMessage({ type: 'REORDER_FAVORITES', orderedUrls, sync: syncEnabled });
     if (!result?.ok || !sameOrder(result.favorites, orderedUrls)) favoritesDirty = true;
   } catch (error) {
     favoritesDirty = true;
@@ -333,13 +359,14 @@ async function saveDragOrder() {
 
 async function deleteFavoriteItem(item) {
   const url = item.dataset.url;
+  nearbyIcons.unobserve(item.querySelector('.fav-icon'));
   removeItemAnimated(item);
   itemsByUrl.delete(url);
   requestedOrigins.delete(url);
   const remainingUrls = [...grid.children].map(el => el.dataset.url);
   suppressNextFavRender = true;
   try {
-    const result = await chrome.runtime.sendMessage({ type: 'DELETE_FAVORITE', url });
+    const result = await chrome.runtime.sendMessage({ type: 'DELETE_FAVORITE', url, sync: syncEnabled });
     if (!result?.ok || !sameOrder(result.favorites, remainingUrls)) favoritesDirty = true;
   } catch (error) {
     favoritesDirty = true;
@@ -419,10 +446,17 @@ chrome.storage.onChanged.addListener((changes, area) => {
     const item = itemsByUrl.get(url);
     if (item) applyIconToImg(item.querySelector('.fav-icon'), url, change.newValue, false);
   }
-  if (changes[STORAGE_KEY]) {
-    if (suppressNextFavRender && sameOrder(changes[STORAGE_KEY].newValue, [...grid.children].map(el => el.dataset.url))) return;
+  if (changes[MODE_KEY]) {
+    if (dragState) finishDrag(null, true);
+    void render();
+    return;
+  }
+  const list = changes[syncEnabled ? SYNC_KEY : STORAGE_KEY];
+  if (list) {
+    const visible = syncEnabled ? list.newValue?.filter(f => !f.hidden) : list.newValue;
+    if (suppressNextFavRender && sameOrder(visible, [...grid.children].map(el => el.dataset.url))) return;
     if (dragState || suppressNextFavRender) favoritesDirty = true;
-    else void render(changes[STORAGE_KEY].newValue);
+    else void render(list.newValue);
   }
 });
 
