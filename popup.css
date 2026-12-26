@@ -1,7 +1,7 @@
 :root {
   color-scheme: light dark;
   --cols: 5;
-  --icon-size: 18px;
+  --icon-size: 16px;
   --tile-size: 34px;
   --gap: 4px;
   --pad-x: 10px;
@@ -141,14 +141,7 @@ body {
   box-shadow: var(--tile-hover-shadow);
 }
 
-#grid:not(.is-dragging) .fav-item:hover:not(.is-holding) .fav-icon {
-  transform: scale(1.06);
-}
-
 #grid:not(.is-dragging) .fav-item:active { background: var(--tile-active); }
-#grid:not(.is-dragging) .fav-item:active:not(.is-holding) .fav-icon {
-  transform: scale(0.95);
-}
 .fav-item:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
 #grid.is-dragging .fav-item { transition: none; }
 
@@ -176,7 +169,7 @@ body {
   display: block;
   width: var(--icon-size);
   height: var(--icon-size);
-  border-radius: 4px;
+  border-radius: 3px;
   object-fit: contain;
   pointer-events: none;
   transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease, filter 200ms ease;
@@ -240,8 +233,6 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
   .fav-item, .fav-icon, #tooltip { transition: none; }
-  #grid:not(.is-dragging) .fav-item:hover:not(.is-holding) .fav-icon,
-  #grid:not(.is-dragging) .fav-item:active:not(.is-holding) .fav-icon { transform: none; }
   #tooltip { transform: none; }
   #panel::before { animation: none; }
   #panel::after { display: none; }

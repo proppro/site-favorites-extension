@@ -52,8 +52,8 @@ function generateLetterIcon(host) {
   const [first = '?'] = host.replace(/^www\./, '');
   const letter = first.toUpperCase().replace(/[<>&"'\u0000-\u001f\uD800-\uDFFF]/gu, '?');
   if (!letterIcons.has(letter)) {
-    const hue = (letter.codePointAt(0) * 29 + 205) % 360;
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="t" x1="0" y1="0" x2="1" y2="1"><stop stop-color="hsl(${hue},78%,60%)"/><stop offset="1" stop-color="hsl(${(hue + 14) % 360},72%,44%)"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#t)"/><rect x="1.5" y="1.5" width="61" height="61" rx="14.5" fill="none" stroke="rgba(255,255,255,0.28)" stroke-width="2"/><text x="32" y="33.5" text-anchor="middle" dominant-baseline="central" font-family="'Segoe UI Variable',system-ui,sans-serif" font-weight="600" font-size="33" fill="#fff">${letter}</text></svg>`;
+    const hue = (letter.codePointAt(0) * 23) % 360;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="t" x2="1" y2="1"><stop stop-color="hsl(${hue},65%,91%)"/><stop offset="1" stop-color="hsl(${hue},55%,73%)"/></linearGradient></defs><rect width="64" height="64" fill="url(#t)"/><text x="32" y="33" text-anchor="middle" dominant-baseline="central" font-family="system-ui,sans-serif" font-weight="600" font-size="36" fill="hsl(${hue},40%,23%)">${letter}</text></svg>`;
     letterIcons.set(letter, `data:image/svg+xml,${encodeURIComponent(svg)}`);
   }
   return letterIcons.get(letter);
