@@ -47,47 +47,8 @@ withExtension(path.resolve(__dirname, '..'), async (worker, context) => {
   page.on('pageerror', e => errors.push(e.message));
   await page.goto('chrome-extension://' + new URL(worker.url()).host + '/popup.html');
   await page.waitForFunction(() => document.querySelectorAll('.fav-item').length === 8);
-
-  // Verify hover tooltip displays site names (e.g. GitHub, 微信) cleanly inside panel bounds.
-  await worker.evaluate(async ([first, second]) => {
-    const { favorites } = await chrome.storage.local.get('favorites');
-    favorites[0].title = 'GitHub';
-    favorites[5].title = '微信';
-    await chrome.storage.local.set({ favorites });
-  }, [urls[0], urls[5]]);
-  await page.waitForFunction(() => document.querySelectorAll('.fav-item')[0]?.dataset.label === 'GitHub' &&
-    document.querySelectorAll('.fav-item')[5]?.dataset.label === '微信');
-  const verifyHoverTooltip = async (index, expected) => {
-    const box = await page.locator('.fav-item').nth(index).boundingBox();
-    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-    await page.waitForFunction(text => {
-      const tip = document.getElementById('tooltip');
-      return tip?.classList.contains('visible') && tip.textContent === text &&
-        getComputedStyle(tip).visibility === 'visible';
-    }, expected);
-    const geom = await page.evaluate(i => {
-      const item = document.querySelectorAll('.fav-item')[i];
-      const panelRect = document.getElementById('panel').getBoundingClientRect();
-      const itemRect = item.getBoundingClientRect();
-      const tipRect = document.getElementById('tooltip').getBoundingClientRect();
-      return { hasNativeTitle: item.hasAttribute('title'), panelRect, itemRect, tipRect };
-    }, index);
-    assert.equal(geom.hasNativeTitle, false);
-    assert.ok(geom.tipRect.left >= geom.panelRect.left && geom.tipRect.right <= geom.panelRect.right + 1);
-    assert.ok(geom.tipRect.top >= geom.panelRect.top && geom.tipRect.bottom <= geom.panelRect.bottom + 1);
-    const overlaps = geom.tipRect.left < geom.itemRect.right && geom.tipRect.right > geom.itemRect.left &&
-      geom.tipRect.top < geom.itemRect.bottom && geom.tipRect.bottom > geom.itemRect.top;
-    assert.equal(overlaps, false);
-  };
-  await verifyHoverTooltip(0, 'GitHub');
-  await verifyHoverTooltip(5, '微信');
-  await page.keyboard.press('Escape');
-  await page.waitForFunction(() => !document.getElementById('tooltip').classList.contains('visible'));
-  await verifyHoverTooltip(0, 'GitHub');
-  await page.mouse.move(250, 250);
-  await page.waitForFunction(() => !document.getElementById('tooltip').classList.contains('visible'));
-  console.log('Hover tooltip display, bounds and dismissal passed');
-
+  assert.equal(await page.evaluate(() => [...document.querySelectorAll('.fav-item')].every(el =>
+    !el.hasAttribute('title') && el.getAttribute('aria-label')) && !document.getElementById('tooltip')), true);
   await page.evaluate(() => { window.firstButton = document.querySelector('.fav-item'); });
   const added = 'https://new.example';
   await worker.evaluate(async url => {

@@ -1,6 +1,5 @@
 const panel = document.getElementById('panel');
 const grid = document.getElementById('grid');
-const tooltip = document.getElementById('tooltip');
 const itemTemplate = document.getElementById('fav-tpl').content.querySelector('.fav-item');
 const STORAGE_KEY = 'favorites';
 const SYNC_KEY = 'syncedFavorites';
@@ -10,10 +9,6 @@ const GRID_COLS = 5;
 const DRAG_THRESHOLD = 5;
 const HOLD_GRACE_MS = 135;
 const HOLD_DELETE_MS = 900;
-const TOOLTIP_MARGIN = 6;
-const TOOLTIP_GAP = 5;
-const TOOLTIP_DELAY_MS = 140;
-const TOOLTIP_WARM_MS = 140;
 const requestedOrigins = new Set();
 const itemsByUrl = new Map();
 const letterIcons = new Map();
@@ -24,9 +19,6 @@ let suppressNextFavRender = false;
 let favoritesDirty = false;
 let renderVersion = 0;
 let syncEnabled = false;
-let tooltipTarget = null;
-let tooltipTimer = 0;
-let tooltipWarmUntil = 0;
 
 // A first sync can add thousands of sites. Only request missing icons near
 // the visible rows, keeping the existing grid and drag positions intact.
@@ -42,12 +34,6 @@ function hostname(url) {
   try { return new URL(url).hostname; } catch { return ''; }
 }
 
-function labelForSite(url, title) {
-  const trimmed = typeof title === 'string' ? title.trim() : '';
-  if (trimmed && trimmed !== url) return trimmed;
-  return hostname(url) || url;
-}
-
 function generateLetterIcon(host) {
   const [first = '?'] = host.replace(/^www\./, '');
   const letter = first.toUpperCase().replace(/[<>&"'\u0000-\u001f\uD800-\uDFFF]/gu, '?');
@@ -57,114 +43,6 @@ function generateLetterIcon(host) {
     letterIcons.set(letter, `data:image/svg+xml,${encodeURIComponent(svg)}`);
   }
   return letterIcons.get(letter);
-}
-
-function positionTooltip(item) {
-  const label = item.dataset.label;
-  if (!label) return false;
-  const panelRect = panel.getBoundingClientRect();
-  const rect = item.getBoundingClientRect();
-  const boundsLeft = Math.max(0, panelRect.left);
-  const boundsTop = Math.max(0, panelRect.top);
-  const boundsRight = Math.min(document.documentElement.clientWidth, panelRect.right);
-  const boundsBottom = Math.min(document.documentElement.clientHeight, panelRect.bottom);
-  if (rect.bottom <= boundsTop || rect.top >= boundsBottom) return false;
-
-  tooltip.textContent = label;
-  const fullMaxW = Math.max(40, boundsRight - boundsLeft - TOOLTIP_MARGIN * 2);
-  tooltip.style.maxWidth = `${fullMaxW}px`;
-  const tipW = tooltip.offsetWidth;
-  const tipH = tooltip.offsetHeight;
-
-  const anchorTop = Math.max(rect.top, boundsTop);
-  const anchorBottom = Math.min(rect.bottom, boundsBottom);
-  const spaceAbove = anchorTop - (boundsTop + TOOLTIP_MARGIN);
-  const spaceBelow = (boundsBottom - TOOLTIP_MARGIN) - anchorBottom;
-
-  let left;
-  let top;
-  let shift = 0;
-
-  if (spaceAbove >= tipH + TOOLTIP_GAP) {
-    top = anchorTop - tipH - TOOLTIP_GAP;
-    left = rect.left + (rect.width - tipW) / 2;
-    left = Math.max(boundsLeft + TOOLTIP_MARGIN, Math.min(left, boundsRight - tipW - TOOLTIP_MARGIN));
-    shift = 3;
-  } else if (spaceBelow >= tipH + TOOLTIP_GAP) {
-    top = anchorBottom + TOOLTIP_GAP;
-    left = rect.left + (rect.width - tipW) / 2;
-    left = Math.max(boundsLeft + TOOLTIP_MARGIN, Math.min(left, boundsRight - tipW - TOOLTIP_MARGIN));
-    shift = -3;
-  } else {
-    // Single-row compact popup: place beside the icon within panel bounds.
-    const spaceRight = (boundsRight - TOOLTIP_MARGIN) - rect.right - TOOLTIP_GAP;
-    const spaceLeft = rect.left - (boundsLeft + TOOLTIP_MARGIN) - TOOLTIP_GAP;
-    const placeRight = spaceRight >= spaceLeft;
-    const sideMaxW = Math.max(36, placeRight ? spaceRight : spaceLeft);
-    tooltip.style.maxWidth = `${sideMaxW}px`;
-    const sideTipW = tooltip.offsetWidth;
-    const sideTipH = tooltip.offsetHeight;
-    top = Math.max(boundsTop + TOOLTIP_MARGIN,
-      Math.min(rect.top + (rect.height - sideTipH) / 2, boundsBottom - sideTipH - TOOLTIP_MARGIN));
-    left = placeRight
-      ? Math.min(boundsRight - sideTipW - TOOLTIP_MARGIN, rect.right + TOOLTIP_GAP)
-      : Math.max(boundsLeft + TOOLTIP_MARGIN, rect.left - sideTipW - TOOLTIP_GAP);
-    shift = 0;
-  }
-
-  tooltip.style.left = `${Math.round(left)}px`;
-  tooltip.style.top = `${Math.round(top)}px`;
-  tooltip.style.setProperty('--tip-shift', `${shift}px`);
-  return true;
-}
-
-function showTooltip(item) {
-  if (!item?.isConnected || dragState) return;
-  clearTimeout(tooltipTimer);
-  tooltipTimer = 0;
-  if (tooltipTarget && tooltipTarget !== item) {
-    tooltipTarget.removeAttribute('aria-describedby');
-  }
-  tooltipTarget = item;
-  if (!positionTooltip(item)) {
-    hideTooltip(true);
-    return;
-  }
-  item.setAttribute('aria-describedby', 'tooltip');
-  tooltip.setAttribute('aria-hidden', 'false');
-  tooltip.classList.add('visible');
-}
-
-function scheduleTooltip(item, immediate = false) {
-  if (!item?.isConnected || dragState) return;
-  clearTimeout(tooltipTimer);
-  tooltipTimer = 0;
-  const warm = tooltip.classList.contains('visible') || performance.now() < tooltipWarmUntil;
-  if (immediate || warm) {
-    showTooltip(item);
-    return;
-  }
-  tooltipTarget = item;
-  tooltipTimer = setTimeout(() => {
-    tooltipTimer = 0;
-    if (tooltipTarget === item) showTooltip(item);
-  }, TOOLTIP_DELAY_MS);
-}
-
-function hideTooltip(resetWarm = false) {
-  clearTimeout(tooltipTimer);
-  tooltipTimer = 0;
-  if (tooltip.classList.contains('visible')) {
-    tooltipWarmUntil = resetWarm ? 0 : performance.now() + TOOLTIP_WARM_MS;
-  } else if (resetWarm) {
-    tooltipWarmUntil = 0;
-  }
-  if (tooltipTarget) {
-    tooltipTarget.removeAttribute('aria-describedby');
-    tooltipTarget = null;
-  }
-  tooltip.classList.remove('visible');
-  tooltip.setAttribute('aria-hidden', 'true');
 }
 
 function requestIcon(url, repair = false) {
@@ -230,7 +108,6 @@ async function render(favs) {
     const urls = new Set(favs.map(f => f.url));
     for (const [url, item] of itemsByUrl) {
       if (urls.has(url)) continue;
-      if (tooltipTarget === item) hideTooltip(true);
       nearbyIcons.unobserve(item.querySelector('.fav-icon'));
       item.remove();
       itemsByUrl.delete(url);
@@ -247,9 +124,8 @@ async function render(favs) {
         // The popup can open while the worker is migrating v1.4 data.
         applyIconToImg(item.querySelector('.fav-icon'), url, state[ICON_PREFIX + url] ?? legacy?.[url]);
       }
-      const label = labelForSite(url, title);
-      if (item.dataset.label !== label) {
-        item.dataset.label = label;
+      const label = title || hostname(url) || url;
+      if (item.getAttribute('aria-label') !== label) {
         item.setAttribute('aria-label', label);
       }
       if (!cursor) tail.appendChild(item);
@@ -257,7 +133,6 @@ async function render(favs) {
       else cursor = cursor.nextElementSibling;
     }
     if (tail.firstChild) grid.appendChild(tail);
-    if (tooltipTarget && tooltip.classList.contains('visible')) showTooltip(tooltipTarget);
   } catch (error) {
     console.warn('Site Favorites:', error);
   }
@@ -354,7 +229,6 @@ function tickHold(state) {
 
 function startDrag(event, item) {
   if (event.button !== 0 || dragState || suppressNextFavRender) return;
-  hideTooltip(true);
   const rect = item.getBoundingClientRect();
   const index = [...grid.children].indexOf(item);
   dragState = { pointerId: event.pointerId, item, startX: event.clientX, startY: event.clientY,
@@ -486,7 +360,6 @@ async function saveDragOrder() {
 }
 
 async function deleteFavoriteItem(item) {
-  if (tooltipTarget === item) hideTooltip(true);
   const url = item.dataset.url;
   nearbyIcons.unobserve(item.querySelector('.fav-icon'));
   removeItemAnimated(item);
@@ -537,26 +410,6 @@ grid.addEventListener('pointerdown', event => {
   const item = event.target.closest?.('.fav-item');
   if (item) startDrag(event, item);
 });
-grid.addEventListener('pointerover', event => {
-  if (dragState || event.pointerType === 'touch') return;
-  const item = event.target.closest?.('.fav-item');
-  if (!item || item === tooltipTarget) return;
-  scheduleTooltip(item);
-});
-grid.addEventListener('pointerout', event => {
-  const item = event.target.closest?.('.fav-item');
-  if (!item || item.contains(event.relatedTarget)) return;
-  if (tooltipTarget === item) hideTooltip(false);
-});
-grid.addEventListener('focusin', event => {
-  if (dragState) return;
-  const item = event.target.closest?.('.fav-item');
-  if (item?.matches(':focus-visible')) scheduleTooltip(item, true);
-});
-grid.addEventListener('focusout', event => {
-  const item = event.target.closest?.('.fav-item');
-  if (item && tooltipTarget === item) hideTooltip(true);
-});
 grid.addEventListener('click', event => {
   // Pointer clicks are handled on pointerup; retain keyboard/assistive clicks.
   const item = event.target.closest?.('.fav-item');
@@ -567,38 +420,21 @@ document.addEventListener('contextmenu', event => event.preventDefault());
 window.addEventListener('pointerup', event => finishDrag(event));
 window.addEventListener('pointercancel', event => finishDrag(event, true));
 grid.addEventListener('lostpointercapture', event => finishDrag(event, true));
-window.addEventListener('blur', () => {
-  hideTooltip(true);
-  finishDrag(null, true);
-});
+window.addEventListener('blur', () => finishDrag(null, true));
 window.addEventListener('keydown', event => {
-  if (event.key !== 'Escape') return;
-  if (dragState) {
-    event.preventDefault();
-    finishDrag(null, true);
-  } else if (tooltip.classList.contains('visible')) {
-    event.preventDefault();
-    hideTooltip(true);
-  }
+  if (event.key !== 'Escape' || !dragState) return;
+  event.preventDefault();
+  finishDrag(null, true);
 });
 
 panel.addEventListener('pointermove', event => {
-  if (!dragState && event.pointerType !== 'touch') {
-    const hovered = event.target.closest?.('.fav-item');
-    if (hovered && hovered !== tooltipTarget) scheduleTooltip(hovered);
-    else if (!hovered && tooltipTarget && !tooltipTarget.matches(':focus-visible')) hideTooltip(false);
-  }
   if (reducedMotion.matches) return;
   panel.style.setProperty('--gx', `${event.clientX}px`);
   panel.style.setProperty('--gy', `${event.clientY}px`);
   panel.classList.add('pointer-active');
 });
-panel.addEventListener('pointerleave', () => {
-  panel.classList.remove('pointer-active');
-  hideTooltip(true);
-});
+panel.addEventListener('pointerleave', () => panel.classList.remove('pointer-active'));
 panel.addEventListener('scroll', () => {
-  hideTooltip(true);
   if (!dragState) return;
   if (dragState.active) updateDragSlot(dragState);
   else finishDrag(null, true);
@@ -613,7 +449,6 @@ chrome.storage.onChanged.addListener((changes, area) => {
     if (item) applyIconToImg(item.querySelector('.fav-icon'), url, change.newValue, false);
   }
   if (changes[MODE_KEY]) {
-    hideTooltip(true);
     if (dragState) finishDrag(null, true);
     void render();
     return;
