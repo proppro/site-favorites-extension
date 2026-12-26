@@ -1,7 +1,7 @@
 :root {
   color-scheme: light dark;
   --cols: 5;
-  --icon-size: 16px;
+  --icon-size: 18px;
   --tile-size: 34px;
   --gap: 4px;
   --pad-x: 10px;
@@ -22,6 +22,10 @@
   --dissolve-mist: rgb(190 38 70 / 13%);
   --poof-rose: rgb(190 38 70 / 52%);
   --poof-frost: rgb(120 120 132 / 42%);
+  --tooltip-bg: rgb(252 252 253 / 95%);
+  --tooltip-border: rgb(0 0 0 / 9%);
+  --tooltip-shadow: 0 4px 12px rgb(0 0 0 / 12%), 0 1px 2px rgb(0 0 0 / 6%);
+  --tooltip-ink: #1b1b1c;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -41,6 +45,10 @@
     --dissolve-mist: rgb(255 110 140 / 16%);
     --poof-rose: rgb(255 155 173 / 75%);
     --poof-frost: rgb(235 235 242 / 55%);
+    --tooltip-bg: rgb(42 43 47 / 95%);
+    --tooltip-border: rgb(255 255 255 / 12%);
+    --tooltip-shadow: 0 6px 16px rgb(0 0 0 / 42%), 0 1px 2px rgb(0 0 0 / 26%);
+    --tooltip-ink: #f3f3f4;
   }
 }
 
@@ -133,7 +141,14 @@ body {
   box-shadow: var(--tile-hover-shadow);
 }
 
+#grid:not(.is-dragging) .fav-item:hover:not(.is-holding) .fav-icon {
+  transform: scale(1.06);
+}
+
 #grid:not(.is-dragging) .fav-item:active { background: var(--tile-active); }
+#grid:not(.is-dragging) .fav-item:active:not(.is-holding) .fav-icon {
+  transform: scale(0.95);
+}
 .fav-item:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
 #grid.is-dragging .fav-item { transition: none; }
 
@@ -161,7 +176,7 @@ body {
   display: block;
   width: var(--icon-size);
   height: var(--icon-size);
-  border-radius: 3px;
+  border-radius: 4px;
   object-fit: contain;
   pointer-events: none;
   transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease, filter 200ms ease;
@@ -190,8 +205,44 @@ body {
   will-change: transform, opacity;
 }
 
+#tooltip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 10002;
+  box-sizing: border-box;
+  max-width: calc(100vw - 12px);
+  padding: 3px 8px;
+  border: 1px solid var(--tooltip-border);
+  border-radius: 6px;
+  background: var(--tooltip-bg);
+  backdrop-filter: blur(16px);
+  box-shadow: var(--tooltip-shadow);
+  color: var(--tooltip-ink);
+  font: 500 12px/16px 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(var(--tip-shift, 3px)) scale(0.97);
+  transition: opacity 110ms ease, transform 140ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 110ms;
+}
+
+#tooltip.visible {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0) scale(1);
+  transition: opacity 120ms ease, transform 150ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .fav-item, .fav-icon { transition: none; }
+  .fav-item, .fav-icon, #tooltip { transition: none; }
+  #grid:not(.is-dragging) .fav-item:hover:not(.is-holding) .fav-icon,
+  #grid:not(.is-dragging) .fav-item:active:not(.is-holding) .fav-icon { transform: none; }
+  #tooltip { transform: none; }
   #panel::before { animation: none; }
   #panel::after { display: none; }
 }

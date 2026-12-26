@@ -79,10 +79,22 @@ withExtension(path.resolve(__dirname, '..'), async (worker, context) => {
   assert.equal((await state())['icon:' + independent[1].url], icon);
   console.log('Mode isolation, drag order, hide and restore without editing Chrome bookmarks passed');
 
+  await page.locator('.fav-item').nth(1).hover();
+  await page.waitForFunction(() => document.getElementById('tooltip')?.classList.contains('visible'));
   await worker.evaluate(id => chrome.bookmarks.remove(id), ids.first);
-  await page.waitForFunction(() => document.querySelectorAll('.fav-item')[1]?.title === 'Other');
+  await page.waitForFunction(() => {
+    const item = document.querySelectorAll('.fav-item')[1];
+    const tip = document.getElementById('tooltip');
+    return item?.dataset.label === 'Other' && item.getAttribute('aria-label') === 'Other' &&
+      tip?.classList.contains('visible') && tip.textContent === 'Other';
+  });
   await worker.evaluate(id => chrome.bookmarks.update(id, { title: 'Renamed' }), ids.other);
-  await page.waitForFunction(() => document.querySelectorAll('.fav-item')[1]?.title === 'Renamed');
+  await page.waitForFunction(() => {
+    const item = document.querySelectorAll('.fav-item')[1];
+    const tip = document.getElementById('tooltip');
+    return item?.dataset.label === 'Renamed' && item.getAttribute('aria-label') === 'Renamed' &&
+      tip?.classList.contains('visible') && tip.textContent === 'Renamed';
+  });
   await worker.evaluate(({ id, c }) => chrome.bookmarks.update(id, { url: c + '/new' }), { id: ids.other, c });
   await waitForSites([b, c]);
   await page.waitForFunction(async () => !Object.hasOwn(await chrome.storage.local.get('icon:https://one.example'), 'icon:https://one.example'));
